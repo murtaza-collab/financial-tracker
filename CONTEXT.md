@@ -166,6 +166,7 @@ financial-tracker/
         'emi_payment' | 'goal_contribution'
   category: string
   note: string
+  trip?: string             // free-text trip tag, e.g. 'UK Nov 2026' (scripts/add-transaction-trip.sql)
   created_at: timestamp
 }
 ```
@@ -305,6 +306,13 @@ File: `src/Layouts/LayoutMenuData.tsx`
 ---
 
 ## Work Log
+
+### 2026-11-17 — Session 6 (requires manual SQL: `scripts/add-transaction-trip.sql`)
+- **Trip tagging** — `transactions.trip` (nullable text). A tagged transaction still counts normally everywhere (balances, budget, category); the tag only adds a separate travel-spend view.
+  - Add Transaction has a "Trip (optional)" field with suggestions from existing trips. The last trip used is remembered in localStorage (`ft_active_trip`) so entries stay pre-tagged while travelling; clearing the field ends it.
+  - Each row has a plane button to tag/re-tag/untag existing transactions (tag only, no balance change). A trip badge on the row filters to that trip.
+  - "All Trips" filter; when a trip is selected, a Trip spend card shows the total of its **expense** transactions across all pages, date range and per-category breakdown.
+  - The insert only sends `trip` when filled, so the app still works before the SQL is run.
 
 ### 2026-10-20/21 — Session 5 (`95905be75`, `aa89d4c60`, `bca3995df`)
 - **Card vs bank balance direction** — A card's `balance` is debt, so it moves opposite to a bank: spending raises it, payments/refunds lower it. Most screens treated cards like banks (e.g. a Transfer *to* the HBL card raised its outstanding instead of lowering it). Now centralised in `src/lib/balances.ts` → `balanceAfter(balance, type, 'out' | 'in', amount)`, used by Transactions (create + delete, incl. transfer/ATM), Splits settlements, Loans, Recurring confirm and Goals. Any new code that changes a balance should use it.

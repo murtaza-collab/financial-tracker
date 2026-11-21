@@ -15,7 +15,17 @@ interface Transaction {
   id: string; date: string; amount: number; type: string;
   account_id: string; to_account_id?: string; category: string;
   note: string; accounts?: { name: string }; is_personal?: boolean;
+  trip?: string | null;
 }
+
+// The trip you're on is remembered so every new transaction is pre-tagged until you clear it
+const ACTIVE_TRIP_KEY = 'ft_active_trip';
+const readActiveTrip = () => { try { return localStorage.getItem(ACTIVE_TRIP_KEY) || ''; } catch { return ''; } };
+const writeActiveTrip = (trip: string) => {
+  try { trip ? localStorage.setItem(ACTIVE_TRIP_KEY, trip) : localStorage.removeItem(ACTIVE_TRIP_KEY); } catch { /* storage unavailable */ }
+};
+
+interface TripSummary { total: number; count: number; from: string; to: string; byCategory: { category: string; total: number }[]; }
 
 const TRANSACTION_TYPES = [
   { value: 'expense', label: 'Expense' },
@@ -48,6 +58,15 @@ const Transactions = () => {
   const [filterType, setFilterType] = useState('');
   const [filterAccount, setFilterAccount] = useState('');
   const [filterCategory, setFilterCategory] = useState('');
+  const [filterTrip, setFilterTrip] = useState('');
+
+  // Trip tagging
+  const [trips, setTrips] = useState<string[]>([]);
+  const [tripInput, setTripInput] = useState(readActiveTrip());
+  const [tripSummary, setTripSummary] = useState<TripSummary | null>(null);
+  const [tagTx, setTagTx] = useState<Transaction | null>(null);
+  const [tagValue, setTagValue] = useState('');
+  const [tagSaving, setTagSaving] = useState(false);
   const [deleteModal, setDeleteModal] = useState(false);
   const [txToDelete, setTxToDelete] = useState<Transaction | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -95,6 +114,49 @@ const [recurringStartDate, setRecurringStartDate] = useState(new Date().toLocale
     if (data) setPeopleList(data);
   };
 
+  const fetchTrips = async () => {
+    const { data, error } = await supabase
+      .from('transactions').select('trip')
+      .eq('user_id', user?.id).not('trip', 'is', null);
+    if (error || !data) return; // column not added yet — trips stay hidden
+    const names = Array.from(new Set(data.map((r: any) => (r.trip || '').trim()).filter(Boolean))) as string[];
+    setTrips(names.sort((a, b) => a.localeCompare(b)));
+  };
+
+  // Totals across the whole trip, not just the current page
+  const fetchTripSummary = async (trip: string) => {
+    if (!trip) { setTripSummary(null); return; }
+    const { data } = await supabase
+      .from('transactions').select('amount, category, date')
+      .eq('user_id', user?.id).eq('trip', trip).eq('type', 'expense');
+    const rows = data || [];
+    const byCat: Record<string, number> = {};
+    rows.forEach(r => { const c = r.category || 'Uncategorised'; byCat[c] = (byCat[c] || 0) + Number(r.amount); });
+    const dates = rows.map(r => r.date).sort();
+    setTripSummary({
+      total: rows.reduce((s, r) => s + Number(r.amount), 0),
+      count: rows.length,
+      from: dates[0] || '',
+      to: dates[dates.length - 1] || '',
+      byCategory: Object.entries(byCat).map(([category, total]) => ({ category, total })).sort((a, b) => b.total - a.total),
+    });
+  };
+
+  const openTagModal = (tx: Transaction) => { setTagTx(tx); setTagValue(tx.trip || ''); };
+
+  const saveTag = async () => {
+    if (!tagTx) return;
+    setTagSaving(true);
+    const trip = tagValue.trim() || null;
+    const { error } = await supabase.from('transactions').update({ trip }).eq('id', tagTx.id);
+    setTagSaving(false);
+    if (error) { alert(`Could not tag the transaction: ${error.message}`); return; }
+    setTagTx(null);
+    fetchTransactions();
+    fetchTrips();
+    fetchTripSummary(filterTrip);
+  };
+
   const fetchTransactions = async () => {
     setLoading(true);
     const from = currentPage * PAGE_SIZE;
@@ -109,6 +171,7 @@ const [recurringStartDate, setRecurringStartDate] = useState(new Date().toLocale
     if (filterType) query = query.eq('type', filterType);
     if (filterAccount) query = query.eq('account_id', filterAccount);
     if (filterCategory) query = query.eq('category', filterCategory);
+    if (filterTrip) query = query.eq('trip', filterTrip);
     const { data, count } = await query;
     if (data) setTransactions(data);
     if (count !== null) setTotalCount(count);
@@ -118,10 +181,12 @@ const [recurringStartDate, setRecurringStartDate] = useState(new Date().toLocale
   useEffect(() => {
     fetchAccounts();
     fetchPeople();
+    fetchTrips();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  useEffect(() => { setCurrentPage(0); }, [filterType, filterAccount, filterCategory]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => { fetchTransactions(); }, [filterType, filterAccount, filterCategory, currentPage]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { setCurrentPage(0); }, [filterType, filterAccount, filterCategory, filterTrip]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { fetchTransactions(); }, [filterType, filterAccount, filterCategory, filterTrip, currentPage]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { fetchTripSummary(filterTrip); }, [filterTrip]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleDeleteClick = (tx: Transaction) => {
     // A card payment is tied to a bill on the Credit Cards page; removing it there
@@ -191,6 +256,8 @@ const [recurringStartDate, setRecurringStartDate] = useState(new Date().toLocale
       setTxToDelete(null);
       fetchTransactions();
       fetchAccounts();
+      fetchTrips();
+      fetchTripSummary(filterTrip);
     } catch (err: any) {
       alert(err.message || 'Failed to delete transaction');
     } finally {
@@ -210,6 +277,7 @@ const [recurringStartDate, setRecurringStartDate] = useState(new Date().toLocale
   setOnBehalfPerson('');
   setLoanPersonName('');
   setLoanPersonId('');
+  setTripInput(readActiveTrip());
   validation.resetForm();
 };
 
@@ -261,6 +329,7 @@ const [recurringStartDate, setRecurringStartDate] = useState(new Date().toLocale
           category: values.category || null,
           note: values.note || null,
           ...(isFamilyTx && { is_personal: false }),
+          ...(tripInput.trim() && { trip: tripInput.trim() }),
         }).select().single();
         if (txError) throw txError;
 
@@ -368,9 +437,11 @@ const [recurringStartDate, setRecurringStartDate] = useState(new Date().toLocale
           if (rrErr) throw new Error(`Transaction saved, but the recurring rule failed: ${rrErr.message}`);
         }
 
+        writeActiveTrip(tripInput.trim());
         toggleModal();
         fetchTransactions();
         fetchAccounts();
+        if (tripInput.trim()) { fetchTrips(); fetchTripSummary(filterTrip); }
       } catch (err: any) {
         setError(err.message || 'Failed to save transaction');
       } finally {
@@ -440,6 +511,33 @@ const [recurringStartDate, setRecurringStartDate] = useState(new Date().toLocale
             </Col>
           </Row>
 
+          {filterTrip && tripSummary && (
+            <Card className="border border-primary-subtle">
+              <CardBody>
+                <div className="d-flex justify-content-between align-items-start flex-wrap gap-3">
+                  <div>
+                    <p className="text-muted mb-1"><i className="ri-flight-takeoff-line me-1"></i>Trip spend — {filterTrip}</p>
+                    <h3 className="text-primary mb-1">{formatCurrency(tripSummary.total)}</h3>
+                    <small className="text-muted">
+                      {tripSummary.count} expense{tripSummary.count === 1 ? '' : 's'}
+                      {tripSummary.from && ` · ${new Date(tripSummary.from).toLocaleDateString('en-PK', { day: '2-digit', month: 'short' })} – ${new Date(tripSummary.to).toLocaleDateString('en-PK', { day: '2-digit', month: 'short', year: 'numeric' })}`}
+                    </small>
+                  </div>
+                  {tripSummary.byCategory.length > 0 && (
+                    <div className="d-flex flex-wrap gap-2">
+                      {tripSummary.byCategory.map(c => (
+                        <div key={c.category} className="border rounded px-3 py-2">
+                          <small className="text-muted d-block">{c.category}</small>
+                          <span className="fw-semibold">{formatCurrency(c.total)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </CardBody>
+            </Card>
+          )}
+
           <Card>
             <CardHeader className="d-flex align-items-center justify-content-between flex-wrap gap-2">
               <h5 className="mb-0">Transaction History</h5>
@@ -456,6 +554,12 @@ const [recurringStartDate, setRecurringStartDate] = useState(new Date().toLocale
                   <option value="">All Categories</option>
                   {categories.map((c: string) => <option key={c} value={c}>{c}</option>)}
                 </Input>
+                {trips.length > 0 && (
+                  <Input type="select" style={{ width: 160 }} value={filterTrip} onChange={e => setFilterTrip(e.target.value)}>
+                    <option value="">All Trips</option>
+                    {trips.map(t => <option key={t} value={t}>{t}</option>)}
+                  </Input>
+                )}
                 <Button color="success" onClick={toggleModal}>
                   <i className="ri-add-line me-1"></i> Add Transaction
                 </Button>
@@ -494,6 +598,11 @@ const [recurringStartDate, setRecurringStartDate] = useState(new Date().toLocale
                             <td>
                               <Badge color={TYPE_COLORS[tx.type]} pill>{TRANSACTION_TYPES.find(t => t.value === tx.type)?.label || tx.type}</Badge>
                               {tx.is_personal === false && <Badge color="secondary" pill className="ms-1">Family</Badge>}
+                              {tx.trip && (
+                                <Badge color="primary" pill className="ms-1 bg-primary-subtle text-primary" style={{ cursor: 'pointer' }} onClick={() => setFilterTrip(tx.trip || '')} title="Show this trip">
+                                  <i className="ri-flight-takeoff-line me-1"></i>{tx.trip}
+                                </Badge>
+                              )}
                             </td>
                             <td>{tx.accounts?.name || '—'}</td>
                             <td>{tx.category || '—'}</td>
@@ -502,6 +611,13 @@ const [recurringStartDate, setRecurringStartDate] = useState(new Date().toLocale
                               {isIn ? '+' : '-'}{formatCurrency(tx.amount)}
                             </td>
                             <td className="text-end">
+                              <button
+                                className="btn btn-sm btn-ghost-primary p-1 me-1"
+                                title={tx.trip ? 'Change trip' : 'Tag to a trip'}
+                                onClick={() => openTagModal(tx)}
+                              >
+                                <i className="ri-flight-takeoff-line fs-15"></i>
+                              </button>
                               <button
                                 className="btn btn-sm btn-ghost-danger p-1"
                                 title="Delete & reverse"
@@ -543,6 +659,35 @@ const [recurringStartDate, setRecurringStartDate] = useState(new Date().toLocale
         onDeleteClick={handleDeleteConfirm}
         onCloseClick={() => { setDeleteModal(false); setTxToDelete(null); }}
       />
+
+      {/* Tag-to-trip Modal */}
+      <Modal isOpen={!!tagTx} toggle={() => setTagTx(null)} size="sm" centered>
+        <ModalHeader toggle={() => setTagTx(null)}>Trip</ModalHeader>
+        <ModalBody>
+          {tagTx && (
+            <p className="text-muted fs-13 mb-2">
+              {formatCurrency(tagTx.amount)} · {tagTx.category || tagTx.note || 'Transaction'}
+            </p>
+          )}
+          <Input
+            type="text" list="trip-options-tag" autoFocus
+            placeholder="Trip name (empty = no trip)"
+            value={tagValue}
+            onChange={e => setTagValue(e.target.value)}
+            onKeyDown={e => { if (e.key === 'Enter') saveTag(); }}
+          />
+          <datalist id="trip-options-tag">
+            {trips.map(t => <option key={t} value={t} />)}
+          </datalist>
+          <small className="text-muted">Only the tag changes — balances stay as they are.</small>
+        </ModalBody>
+        <ModalFooter>
+          <Button color="light" onClick={() => setTagTx(null)}>Cancel</Button>
+          <Button color="primary" onClick={saveTag} disabled={tagSaving}>
+            {tagSaving && <Spinner size="sm" className="me-2" />}Save
+          </Button>
+        </ModalFooter>
+      </Modal>
 
       {/* Add Transaction Modal */}
       <Modal isOpen={modal} toggle={toggleModal} size="md" centered>
@@ -669,6 +814,24 @@ const [recurringStartDate, setRecurringStartDate] = useState(new Date().toLocale
                 value={validation.values.note}
                 onChange={validation.handleChange}
               />
+            </FormGroup>
+
+            <FormGroup>
+              <Label><i className="ri-flight-takeoff-line me-1"></i>Trip (optional)</Label>
+              <Input
+                type="text" list="trip-options"
+                placeholder="e.g. UK Nov 2026 — leave empty if not travelling"
+                value={tripInput}
+                onChange={e => setTripInput(e.target.value)}
+              />
+              <datalist id="trip-options">
+                {trips.map(t => <option key={t} value={t} />)}
+              </datalist>
+              <small className="text-muted">
+                {tripInput.trim()
+                  ? 'Saved as normal, and also counted in this trip\'s spend. Stays filled in for your next entries until you clear it.'
+                  : 'Tag spending to a trip to see travel spend separately.'}
+              </small>
             </FormGroup>
 
             {/* On-behalf-of toggle — all expense types */}
