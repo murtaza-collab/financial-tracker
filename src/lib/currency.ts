@@ -39,6 +39,16 @@ export const currencyInfo = (code?: string | null): CurrencyInfo => {
   return CURRENCIES.find(x => x.code === c) || { code: c, symbol: c, name: c, decimals: 2 };
 };
 
+/**
+ * A currency code the app supports, else the default. Profiles created before
+ * multi-currency were seeded with 'INR', which is not offered — treat any
+ * unsupported code as PKR so it can't leak into new accounts or Splits.
+ */
+export const supportedCurrency = (code?: string | null): string => {
+  const c = (code || '').toUpperCase();
+  return CURRENCIES.some(x => x.code === c) ? c : DEFAULT_CURRENCY;
+};
+
 /** Currency of any row that may carry one; rows saved before multi-currency are PKR. */
 export const curOf = (row?: { currency?: string | null } | null): string =>
   (row?.currency || DEFAULT_CURRENCY).toUpperCase();

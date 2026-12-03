@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Container, Row, Col, Card, CardBody, CardHeader, Button, Modal, ModalHeader, ModalBody, ModalFooter, Form, FormGroup, Label, Input, Alert, Badge, Spinner, Table, Nav, NavItem, NavLink, Progress } from 'reactstrap';
 import { supabase } from '../../lib/supabase';
 import { useAuth } from '../../context/AuthContext';
-import { formatCurrency, curOf, currencyInfo, currenciesIn, CURRENCIES, Totals, addTo } from '../../lib/currency';
+import { formatCurrency, curOf, currencyInfo, currenciesIn, CURRENCIES, Totals, addTo, supportedCurrency } from '../../lib/currency';
 import { useDefaultCurrency } from '../../hooks/useDefaultCurrency';
 import CurrencyTotals from '../../Components/Common/CurrencyTotals';
 import { balanceAfter, accountOptionLabel } from '../../lib/balances';
@@ -201,7 +201,7 @@ const Splits = () => {
   // The creator's opening balance on me is in the creator's default currency
   const sharedOpeningCurrency = (personId: string) => {
     const person = sharedPeople.find(p => p.id === personId);
-    return curOf(creators.find(c => c.id === person?.user_id));
+    return supportedCurrency(creators.find(c => c.id === person?.user_id)?.currency);
   };
 
   // Currencies with any activity between me and this creator

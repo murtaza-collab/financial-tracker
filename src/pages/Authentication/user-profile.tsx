@@ -3,7 +3,7 @@ import { Container, Row, Col, Card, CardBody, CardHeader, Button, Form, FormGrou
 import { supabase } from '../../lib/supabase';
 import { useAuth } from '../../context/AuthContext';
 import BreadCrumb from '../../Components/Common/BreadCrumb';
-import { CURRENCIES, DEFAULT_CURRENCY, currencyInfo } from '../../lib/currency';
+import { CURRENCIES, DEFAULT_CURRENCY, currencyInfo, supportedCurrency } from '../../lib/currency';
 
 const UserProfile = () => {
   const { user, signOut } = useAuth();
@@ -50,7 +50,8 @@ const UserProfile = () => {
     if (data) {
       setName(data.name || user?.user_metadata?.name || '');
       setEmail(data.email || user?.email || '');
-      if (data.currency) setCurrency(String(data.currency).toUpperCase());
+      // Unsupported codes (old 'INR' seed) show and save as PKR
+      setCurrency(supportedCurrency(data.currency));
     }
     setLoading(false);
   };
