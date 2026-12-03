@@ -300,11 +300,11 @@ File: `src/Layouts/LayoutMenuData.tsx`
 | 2026-10-21 | Loans + Splits computed the new account balance from page-load state — now fetch the balance fresh at submit | ✅ Fixed |
 | 2026-07-23 | No SMTP configured — forgot-password disabled; set up Resend/Brevo before launch, then un-hide the link | ⚠️ Open |
 | 2026-07-23 | Supabase Site URL + Google redirect URIs point at `localhost:3000` — switch to real domain at launch | ⚠️ Open |
-| 2026-07-23 | 4 commits local, not yet pushed | ⚠️ Pending push |
+| 2026-07-23 | 4 commits local, not yet pushed | ✅ Pushed |
 | 2026-05-01 | Notifications menu item + Settings header removed from sidebar | ✅ Committed (`2451f29`) |
 | — | Firebase configured but commented out | Intentional — Supabase is primary |
-| — | ~40 Velzon template page dirs in `src/pages/` (CRM, Crypto, Ecommerce, etc.) — none routed | Pending cleanup — see Backlog |
-| — | 14 `/auth-*` template routes registered in `allRoutes.tsx` but not used in real flow | Pending cleanup |
+| — | ~40 Velzon template page dirs in `src/pages/` (CRM, Crypto, Ecommerce, etc.) — none routed | ✅ Removed (`bb9276d7e`) |
+| — | 14 `/auth-*` template routes registered in `allRoutes.tsx` but not used in real flow | ✅ Removed (`bb9276d7e`) |
 
 ---
 
@@ -391,30 +391,16 @@ File: `src/Layouts/LayoutMenuData.tsx`
 
 > Add items here as they come up during development.
 
-- [ ] **Remove Velzon template page directories** — ~40 dirs in `src/pages/` that are not routed. Removing them will shrink the build significantly and may remove the need for `--max-old-space-size=4096`. Dirs to delete listed in the "Template Cleanup" section below.
-- [ ] **Remove template auth routes** from `allRoutes.tsx` — 14 `/auth-*` basic/cover routes not used in the real flow (real flow uses `/login`, `/register`, `/forgot-password`, `/reset-password`, `/logout`)
+- [x] **Remove Velzon template page directories + `/auth-*` routes** — done in `bb9276d7e`
+- [x] **Remove unimported template files** — 565 files (~22 MB): template images, unused `Components/Common`, demo data, locales/`i18n.ts`. Build output unchanged.
+- [ ] **Prune template Redux slices** — `src/slices/index.ts` still combines CRM/crypto/ecommerce/etc. reducers that no page reads; they're bundled into the JS.
 - [ ] Push to production / finalize launch
 
 ---
 
-## Template Cleanup (Pending)
+## Template Cleanup
 
-### `src/pages/` directories to delete (none are in `allRoutes.tsx`)
-
-**Unused dashboards:**
-`DashboardAnalytics`, `DashboardBlog`, `DashboardCrm`, `DashboardCrypto`, `DashboardJob`, `DashboardNFT`, `DashboardProject`
-
-**Unused feature pages:**
-`BaseUi`, `AdvanceUi`, `Forms`, `Tables`, `Charts`, `Calendar`, `Chat`, `Crm`, `Crypto`, `Ecommerce`, `Invoices`, `Jobs`, `Projects`, `Tasks`, `ToDo`, `Maps`, `Icons`, `Widgets`, `Pages`, `Email`, `EmailInbox`, `FileManager`, `NFTMarketplace`, `SupportTickets`
-
-**Unused auth variants** (real auth uses `Authentication/`, not these):
-`AuthenticationInner/` — contains Basic/Cover login, signup, lockscreen, 2FA, etc.
-
-### `allRoutes.tsx` routes to remove
-
-All `/auth-*` routes (lines 87–107) — these load `AuthenticationInner` pages that are not part of the real user flow. The real routes (`/login`, `/register`, `/forgot-password`, `/reset-password`, `/logout`) stay.
-
-Optionally keep: `/pages-maintenance`, `/pages-coming-soon`, `/auth-404-alt`, `/auth-500` (useful for error handling).
+Done. Template pages/routes went in `bb9276d7e`; unimported assets, components, demo data and locales in the 2026-10-21 cleanup (verified: production build output identical before/after). Only the template Redux slices remain — see Backlog.
 
 ---
 
