@@ -2,18 +2,21 @@ import React, { useEffect, useState } from 'react';
 import { Container, Row, Col, Card, CardBody, CardHeader, Button, Modal, ModalHeader, ModalBody, ModalFooter, Form, FormGroup, Label, Input, Alert, Badge, Spinner, Progress, Table } from 'reactstrap';
 import { supabase } from '../../lib/supabase';
 import { useAuth } from '../../context/AuthContext';
-import { formatCurrency } from '../../lib/currency';
+import { formatCurrency, curOf, sumByCurrency, Totals } from '../../lib/currency';
+import CurrencyTotals from '../../Components/Common/CurrencyTotals';
 import BreadCrumb from '../../Components/Common/BreadCrumb';
 import StatementRecon from './StatementRecon';
 
 interface CreditCard {
   id: string; name: string; bank_name: string; balance: number;
   credit_limit: number; billing_date: number; due_date: number; last_four: string;
+  currency?: string;
 }
 interface Bill {
   id: string; account_id: string; month: string; billing_date: string;
   due_date: string; status: string; total_amount: number;
   statement_amount: number; minimum_due: number; total_paid: number;
+  currency?: string;
 }
 interface BillPayment {
   id: string; bill_id: string; amount: number; paid_date: string;
@@ -93,6 +96,7 @@ const CreditCards = () => {
     const dueDateObj = new Date(year, dueMonth, dueDay);
     return {
       user_id: user?.id, account_id: card.id, month: monthKey,
+      currency: curOf(card), // a bill is in its card's currency
       billing_date: billingDateObj.toLocaleDateString('en-CA'),
       due_date: dueDateObj.toLocaleDateString('en-CA'),
       status: 'pending', total_amount: 0,
@@ -119,7 +123,7 @@ const CreditCards = () => {
     // Fetch cards and bank accounts in parallel
     const [{ data: cardData }, { data: bankData }] = await Promise.all([
       supabase.from('accounts').select('*').eq('user_id', user?.id).eq('type', 'credit_card').eq('is_archived', false).order('name', { ascending: true }),
-      supabase.from('accounts').select('id, name, balance, type, credit_limit').eq('user_id', user?.id).eq('is_archived', false).in('type', ['bank_savings', 'bank_current', 'cash', 'custom_wallet', 'credit_card']).order('name', { ascending: true }),
+      supabase.from('accounts').select('id, name, balance, type, credit_limit, currency').eq('user_id', user?.id).eq('is_archived', false).in('type', ['bank_savings', 'bank_current', 'cash', 'custom_wallet', 'credit_card']).order('name', { ascending: true }),
     ]);
 
     if (cardData) {
@@ -185,7 +189,7 @@ const CreditCards = () => {
     const in5Days = new Date(); in5Days.setDate(in5Days.getDate() + 5);
     const { data: urgentData } = await supabase
       .from('bills')
-      .select('*, accounts(name)')
+      .select('*, accounts(name, currency)')
       .eq('user_id', user?.id)
       .neq('status', 'paid')
       .lte('due_date', in5Days.toLocaleDateString('en-CA'))
@@ -333,6 +337,7 @@ const CreditCards = () => {
           type: 'credit_card_payment',
           account_id: payAccount,
           to_account_id: selectedBill.account_id,
+          currency: billCurrency,
           category: 'Credit Card Payment',
           note: payNote || `${freshCard?.name} payment - ${getMonthLabel(selectedBill.month)}`,
         });
@@ -446,8 +451,14 @@ const CreditCards = () => {
     }
   };
 
-  const totalOutstanding = cards.reduce((s, c) => s + Number(c.balance), 0);
-  const totalLimit = cards.reduce((s, c) => s + Number(c.credit_limit), 0);
+  // One total per currency — cards in different currencies are never added
+  const totalOutstanding: Totals = sumByCurrency(cards, c => Number(c.balance), curOf);
+  const totalLimit: Totals = sumByCurrency(cards, c => Number(c.credit_limit), curOf);
+  const outstandingSum = Object.values(totalOutstanding).reduce((a, b) => a + b, 0);
+  const singleCurrency = Object.keys(totalLimit).length <= 1;
+  const limitSum = Object.values(totalLimit).reduce((a, b) => a + b, 0);
+  // A bill (and its payments) is in its card's currency
+  const billCurrency = curOf(cards.find(c => c.id === selectedBill?.account_id) || selectedBill);
   const paidBills = bills.filter(b => b.status === 'paid').length;
   const partialBills = bills.filter(b => b.status === 'partial').length;
   const pendingBills = bills.filter(b => b.status === 'pending').length;
@@ -496,7 +507,7 @@ const CreditCards = () => {
                         <span className={isOverdue ? 'text-danger fw-semibold' : 'text-warning fw-semibold'}>
                           {isOverdue ? `Overdue ${Math.abs(days)}d` : days === 0 ? 'Due today!' : `Due in ${days}d`}
                         </span>
-                        {rem > 0 && <><span className="text-muted">•</span><span className="text-danger">{formatCurrency(rem)} left</span></>}
+                        {rem > 0 && <><span className="text-muted">•</span><span className="text-danger">{formatCurrency(rem, b.accounts?.currency || curOf(b))} left</span></>}
                         <span className="text-muted">•</span>
                         <Badge color={b.status === 'partial' ? 'warning' : 'danger'} pill className="fs-11">{b.status === 'partial' ? 'Partial' : 'Pending'}</Badge>
                       </div>
@@ -514,12 +525,12 @@ const CreditCards = () => {
                   <div className="d-flex justify-content-between">
                     <div>
                       <p className="text-muted mb-1">Total Outstanding</p>
-                      <h4 className="text-danger">{formatCurrency(totalOutstanding)}</h4>
-                      <small className="text-muted">of {formatCurrency(totalLimit)} limit</small>
+                      <h4 className="text-danger"><CurrencyTotals totals={totalOutstanding} primaryFirst /></h4>
+                      <small className="text-muted">of <CurrencyTotals totals={totalLimit} inline /> limit</small>
                     </div>
                     <div className="avatar-sm"><span className="avatar-title bg-danger-subtle rounded-circle fs-3"><i className="ri-bank-card-line text-danger"></i></span></div>
                   </div>
-                  {totalLimit > 0 && <Progress value={(totalOutstanding / totalLimit) * 100} color="danger" className="mt-2" style={{ height: 4 }} />}
+                  {singleCurrency && limitSum > 0 && <Progress value={(outstandingSum / limitSum) * 100} color="danger" className="mt-2" style={{ height: 4 }} />}
                 </CardBody>
               </Card>
             </Col>
@@ -647,13 +658,13 @@ const CreditCards = () => {
                       {/* Left — Card info */}
                       <Col md={4} className="border-end">
                         <p className="text-muted mb-1 fs-12">{card.balance < 0 ? 'Credit Balance (Overpaid)' : 'Current Outstanding (Card Balance)'}</p>
-                        <h4 className={card.balance < 0 ? 'text-success' : 'text-danger'}>{formatCurrency(Math.abs(card.balance))}{card.balance < 0 ? ' CR' : ''}</h4>
+                        <h4 className={card.balance < 0 ? 'text-success' : 'text-danger'}>{formatCurrency(Math.abs(card.balance), curOf(card))}{card.balance < 0 ? ' CR' : ''}</h4>
                         <Progress value={Math.max(0, utilization)} color={utilization > 80 ? 'danger' : utilization > 60 ? 'warning' : 'success'} style={{ height: 6 }} className="mb-1" />
-                        <small className="text-muted">{Math.max(0, utilization).toFixed(1)}% of {formatCurrency(card.credit_limit)} utilized</small>
+                        <small className="text-muted">{Math.max(0, utilization).toFixed(1)}% of {formatCurrency(card.credit_limit, curOf(card))} utilized</small>
                         {card.credit_limit > 0 && (
                           <div className="mt-2">
                             <p className="text-muted mb-0 fs-12">Available Limit</p>
-                            <h5 className="text-success mb-0">{formatCurrency(card.credit_limit - card.balance)}</h5>
+                            <h5 className="text-success mb-0">{formatCurrency(card.credit_limit - card.balance, curOf(card))}</h5>
                           </div>
                         )}
 
@@ -674,21 +685,21 @@ const CreditCards = () => {
                           <>
                             <div className="d-flex justify-content-between mb-1">
                               <span className="text-muted fs-12">Statement Amount</span>
-                              <span className="fw-semibold">{formatCurrency(stmtAmt)}</span>
+                              <span className="fw-semibold">{formatCurrency(stmtAmt, curOf(card))}</span>
                             </div>
                             {bill?.minimum_due ? (
                               <div className="d-flex justify-content-between mb-1">
                                 <span className="text-muted fs-12">Minimum Due</span>
-                                <span className="fw-semibold text-warning">{formatCurrency(bill.minimum_due)}</span>
+                                <span className="fw-semibold text-warning">{formatCurrency(bill.minimum_due, curOf(card))}</span>
                               </div>
                             ) : null}
                             <div className="d-flex justify-content-between mb-1">
                               <span className="text-muted fs-12">Total Paid</span>
-                              <span className="fw-semibold text-success">{formatCurrency(totalPaid)}</span>
+                              <span className="fw-semibold text-success">{formatCurrency(totalPaid, curOf(card))}</span>
                             </div>
                             <div className="d-flex justify-content-between mb-2">
                               <span className="text-muted fs-12">Remaining</span>
-                              <span className={`fw-semibold ${remaining > 0 ? 'text-danger' : 'text-success'}`}>{formatCurrency(remaining)}</span>
+                              <span className={`fw-semibold ${remaining > 0 ? 'text-danger' : 'text-success'}`}>{formatCurrency(remaining, curOf(card))}</span>
                             </div>
                             <Progress value={paidPct} color={paidPct >= 100 ? 'success' : paidPct > 50 ? 'warning' : 'danger'} style={{ height: 8 }} className="mb-1" />
                             <small className="text-muted">{paidPct.toFixed(0)}% paid</small>
@@ -738,7 +749,7 @@ const CreditCards = () => {
                                           ? <span className="text-info fst-italic">Third-party</span>
                                           : <span className="text-muted fst-italic">pre-existing</span>}
                                     </td>
-                                    <td className="fs-12 text-end text-success fw-semibold">{formatCurrency(p.amount)}</td>
+                                    <td className="fs-12 text-end text-success fw-semibold">{formatCurrency(p.amount, curOf(card))}</td>
                                     <td className="text-end">
                                       <button
                                         className="btn btn-sm btn-ghost-danger p-0 px-1"
@@ -782,11 +793,11 @@ const CreditCards = () => {
           )}
           <Form>
             <FormGroup>
-              <Label>Statement Amount (PKR) <span className="text-danger">*</span></Label>
+              <Label>Statement Amount ({billCurrency}) <span className="text-danger">*</span></Label>
               <Input type="number" value={stmtAmount} onChange={e => setStmtAmount(e.target.value)} placeholder="Total bill amount from statement" />
             </FormGroup>
             <FormGroup>
-              <Label>Minimum Due (PKR)</Label>
+              <Label>Minimum Due ({billCurrency})</Label>
               <Input type="number" value={stmtMinDue} onChange={e => setStmtMinDue(e.target.value)} placeholder="Minimum payment required" />
             </FormGroup>
             <FormGroup>
@@ -817,7 +828,7 @@ const CreditCards = () => {
                     <Row>
                       <Col md={6}>
                         <FormGroup className="mb-2">
-                          <Label className="fs-12">Amount Paid (PKR)</Label>
+                          <Label className="fs-12">Amount Paid ({billCurrency})</Label>
                           <Input type="number" value={stmtAlreadyPaid} onChange={e => setStmtAlreadyPaid(e.target.value)} placeholder="0" />
                         </FormGroup>
                       </Col>
@@ -870,15 +881,15 @@ const CreditCards = () => {
                 <>
                   <div className="d-flex justify-content-between">
                     <small className="text-muted">Statement</small>
-                    <small className="fw-semibold">{formatCurrency(selectedBill.statement_amount)}</small>
+                    <small className="fw-semibold">{formatCurrency(selectedBill.statement_amount, billCurrency)}</small>
                   </div>
                   <div className="d-flex justify-content-between">
                     <small className="text-muted">Paid so far</small>
-                    <small className="fw-semibold text-success">{formatCurrency(selectedBill.total_paid)}</small>
+                    <small className="fw-semibold text-success">{formatCurrency(selectedBill.total_paid, billCurrency)}</small>
                   </div>
                   <div className="d-flex justify-content-between">
                     <small className="text-muted">Remaining</small>
-                    <small className="fw-semibold text-danger">{formatCurrency(Math.max(0, selectedBill.statement_amount - selectedBill.total_paid))}</small>
+                    <small className="fw-semibold text-danger">{formatCurrency(Math.max(0, selectedBill.statement_amount - selectedBill.total_paid), billCurrency)}</small>
                   </div>
                 </>
               ) : (
@@ -892,7 +903,7 @@ const CreditCards = () => {
               <Input type="date" value={payDate} onChange={e => setPayDate(e.target.value)} />
             </FormGroup>
             <FormGroup>
-              <Label>Amount (PKR) <span className="text-danger">*</span></Label>
+              <Label>Amount ({billCurrency}) <span className="text-danger">*</span></Label>
               <Input type="number" value={payAmount} onChange={e => setPayAmount(e.target.value)} placeholder="Amount paid" />
             </FormGroup>
             <FormGroup check className="mb-3">
@@ -923,7 +934,8 @@ const CreditCards = () => {
                       card: { label: 'Credit Cards', accounts: [] },
                     };
                     payFromAccounts
-                      .filter(a => a.id !== selectedBill?.account_id)
+                      // Only accounts in the card's currency — the same amount leaves one and clears the other
+                      .filter(a => a.id !== selectedBill?.account_id && curOf(a) === billCurrency)
                       .forEach(a => {
                         if (a.type === 'bank_savings' || a.type === 'bank_current') groups.bank.accounts.push(a);
                         else if (a.type === 'cash' || a.type === 'custom_wallet') groups.wallet.accounts.push(a);
@@ -933,7 +945,7 @@ const CreditCards = () => {
                       <optgroup key={g.label} label={g.label}>
                         {g.accounts.map(a => (
                           <option key={a.id} value={a.id}>
-                            {a.name} — {a.type === 'credit_card' ? `Available: ${formatCurrency((a.credit_limit ?? 0) - a.balance)}` : formatCurrency(a.balance)}
+                            {a.name} — {a.type === 'credit_card' ? `Available: ${formatCurrency((a.credit_limit ?? 0) - a.balance, curOf(a))}` : formatCurrency(a.balance, curOf(a))}
                           </option>
                         ))}
                       </optgroup>

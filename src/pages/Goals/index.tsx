@@ -4,15 +4,17 @@ import * as Yup from 'yup';
 import { useFormik } from 'formik';
 import { supabase } from '../../lib/supabase';
 import { useAuth } from '../../context/AuthContext';
-import { formatCurrency } from '../../lib/currency';
+import { formatCurrency, curOf, sumByCurrency } from '../../lib/currency';
+import CurrencyTotals from '../../Components/Common/CurrencyTotals';
 import { balanceAfter, accountOptionLabel } from '../../lib/balances';
 import BreadCrumb from '../../Components/Common/BreadCrumb';
 
-interface Account { id: string; name: string; type: string; balance: number; credit_limit?: number; }
+interface Account { id: string; name: string; type: string; balance: number; credit_limit?: number; currency?: string; }
 interface Goal {
   id: string; name: string; target_amount: number; target_date: string;
   account_id: string; current_amount: number; status: string;
   accounts?: { name: string };
+  currency?: string;
 }
 
 const Goals = () => {
@@ -37,7 +39,7 @@ const Goals = () => {
   const fetchData = async () => {
     setLoading(true);
     const { data: accData } = await supabase
-      .from('accounts').select('id, name, type, balance, credit_limit')
+      .from('accounts').select('id, name, type, balance, credit_limit, currency')
       .eq('user_id', user?.id).eq('is_archived', false).order('name', { ascending: true });
 
     const { data: goalData } = await supabase
@@ -74,6 +76,8 @@ const Goals = () => {
           target_amount: Number(values.target_amount),
           target_date: values.target_date || null,
           account_id: values.account_id,
+          // A goal is in its savings account's currency
+          currency: curOf(accounts.find(a => a.id === values.account_id)),
           current_amount: 0,
           status: 'active',
         });
@@ -100,7 +104,7 @@ const Goals = () => {
 
   const handleDeleteGoal = async (goal: Goal) => {
   const confirmMsg = goal.current_amount > 0
-    ? `Delete "${goal.name}"? ${formatCurrency(goal.current_amount)} has already been saved. The money remains in ${goal.accounts?.name} — only the goal tracker will be deleted.`
+    ? `Delete "${goal.name}"? ${formatCurrency(goal.current_amount, curOf(goal))} has already been saved. The money remains in ${goal.accounts?.name} — only the goal tracker will be deleted.`
     : `Delete "${goal.name}"?`;
 
   if (!window.confirm(confirmMsg)) return;
@@ -141,6 +145,7 @@ const Goals = () => {
         to_account_id: selectedGoal.account_id,
         goal_id: selectedGoal.id,
         category: 'Savings',
+        currency: curOf(selectedGoal),
         note: contribNote || `${selectedGoal.name} contribution`,
       }).select().single();
 
@@ -197,8 +202,11 @@ const Goals = () => {
 
   const activeGoals = goals.filter(g => g.status === 'active');
   const achievedGoals = goals.filter(g => g.status === 'achieved');
-  const totalSaved = goals.reduce((s, g) => s + Number(g.current_amount), 0);
-  const totalTarget = goals.reduce((s, g) => s + Number(g.target_amount), 0);
+  // One total per currency — goals in different currencies are never added
+  const totalSaved = sumByCurrency(goals, g => Number(g.current_amount), curOf);
+  const totalTarget = sumByCurrency(goals, g => Number(g.target_amount), curOf);
+  const newGoalCurrency = curOf(accounts.find(a => a.id === goalForm.values.account_id));
+  const goalCurrency = curOf(selectedGoal);
 
   return (
     <React.Fragment>
@@ -213,7 +221,7 @@ const Goals = () => {
                   <div className="d-flex justify-content-between">
                     <div>
                       <p className="text-muted mb-1">Total Saved</p>
-                      <h4 className="text-success">{formatCurrency(totalSaved)}</h4>
+                      <h4 className="text-success"><CurrencyTotals totals={totalSaved} primaryFirst /></h4>
                     </div>
                     <div className="avatar-sm"><span className="avatar-title bg-success-subtle rounded-circle fs-3"><i className="ri-safe-line text-success"></i></span></div>
                   </div>
@@ -226,7 +234,7 @@ const Goals = () => {
                   <div className="d-flex justify-content-between">
                     <div>
                       <p className="text-muted mb-1">Total Target</p>
-                      <h4 className="text-primary">{formatCurrency(totalTarget)}</h4>
+                      <h4 className="text-primary"><CurrencyTotals totals={totalTarget} primaryFirst /></h4>
                     </div>
                     <div className="avatar-sm"><span className="avatar-title bg-primary-subtle rounded-circle fs-3"><i className="ri-target-line text-primary"></i></span></div>
                   </div>
@@ -308,16 +316,16 @@ const Goals = () => {
                         <div className="mb-3">
                           <div className="d-flex justify-content-between mb-1">
                             <small className="text-muted">Saved</small>
-                            <small className="fw-semibold text-success">{formatCurrency(goal.current_amount)}</small>
+                            <small className="fw-semibold text-success">{formatCurrency(goal.current_amount, curOf(goal))}</small>
                           </div>
                           <div className="d-flex justify-content-between mb-1">
                             <small className="text-muted">Target</small>
-                            <small className="fw-semibold">{formatCurrency(goal.target_amount)}</small>
+                            <small className="fw-semibold">{formatCurrency(goal.target_amount, curOf(goal))}</small>
                           </div>
                           <div className="d-flex justify-content-between mb-2">
                             <small className="text-muted">Remaining</small>
                             <small className={`fw-semibold ${remaining > 0 ? 'text-danger' : 'text-success'}`}>
-                              {remaining > 0 ? formatCurrency(remaining) : 'Goal Achieved! 🎉'}
+                              {remaining > 0 ? formatCurrency(remaining, curOf(goal)) : 'Goal Achieved! 🎉'}
                             </small>
                           </div>
                           <Progress
@@ -345,7 +353,7 @@ const Goals = () => {
                             {monthlyNeeded && monthlyNeeded > 0 && (
                               <div className="d-flex justify-content-between mt-1">
                                 <small className="text-muted">Need per month</small>
-                                <small className="fw-semibold text-warning">{formatCurrency(monthlyNeeded)}/month</small>
+                                <small className="fw-semibold text-warning">{formatCurrency(monthlyNeeded, curOf(goal))}/month</small>
                               </div>
                             )}
                           </div>
@@ -385,7 +393,7 @@ const Goals = () => {
             <Row>
               <Col md={6}>
                 <FormGroup>
-                  <Label>Target Amount (PKR) <span className="text-danger">*</span></Label>
+                  <Label>Target Amount ({newGoalCurrency}) <span className="text-danger">*</span></Label>
                   <Input
                     type="number" name="target_amount" placeholder="0.00"
                     value={goalForm.values.target_amount}
@@ -417,7 +425,7 @@ const Goals = () => {
                 <option value="">Select dedicated savings account...</option>
                 {accounts.map(a => <option key={a.id} value={a.id}>{accountOptionLabel(a)}</option>)}
               </Input>
-              <small className="text-muted">This is where your saved money will be transferred to</small>
+              <small className="text-muted">This is where your saved money will be transferred to. The goal is in this account's currency.</small>
             </FormGroup>
           </Form>
         </ModalBody>
@@ -441,15 +449,15 @@ const Goals = () => {
             <div className="bg-light rounded p-3 mb-3">
               <div className="d-flex justify-content-between">
                 <small className="text-muted">Goal Target</small>
-                <small className="fw-semibold">{formatCurrency(selectedGoal.target_amount)}</small>
+                <small className="fw-semibold">{formatCurrency(selectedGoal.target_amount, goalCurrency)}</small>
               </div>
               <div className="d-flex justify-content-between mt-1">
                 <small className="text-muted">Saved so far</small>
-                <small className="fw-semibold text-success">{formatCurrency(selectedGoal.current_amount)}</small>
+                <small className="fw-semibold text-success">{formatCurrency(selectedGoal.current_amount, goalCurrency)}</small>
               </div>
               <div className="d-flex justify-content-between mt-1">
                 <small className="text-muted">Remaining</small>
-                <small className="fw-semibold text-danger">{formatCurrency(selectedGoal.target_amount - selectedGoal.current_amount)}</small>
+                <small className="fw-semibold text-danger">{formatCurrency(selectedGoal.target_amount - selectedGoal.current_amount, goalCurrency)}</small>
               </div>
               <div className="d-flex justify-content-between mt-1 pt-1 border-top">
                 <small className="text-muted">Transfers to</small>
@@ -465,7 +473,7 @@ const Goals = () => {
               <Input type="date" value={contribDate} onChange={e => setContribDate(e.target.value)} />
             </FormGroup>
             <FormGroup>
-              <Label>Amount (PKR) <span className="text-danger">*</span></Label>
+              <Label>Amount ({goalCurrency}) <span className="text-danger">*</span></Label>
               <Input
                 type="number" value={contribAmount}
                 onChange={e => setContribAmount(e.target.value)}
@@ -477,7 +485,8 @@ const Goals = () => {
               <Input type="select" value={contribAccount} onChange={e => setContribAccount(e.target.value)}>
                 <option value="">Select account to transfer from...</option>
                 {accounts
-                  .filter(a => a.id !== selectedGoal?.account_id)
+                  // Only accounts in the goal's currency — the same amount leaves one and lands in the other
+                  .filter(a => a.id !== selectedGoal?.account_id && curOf(a) === goalCurrency)
                   .map(a => <option key={a.id} value={a.id}>{accountOptionLabel(a)}</option>)}
               </Input>
               {selectedGoal && (

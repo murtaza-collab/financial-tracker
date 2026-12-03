@@ -1,7 +1,7 @@
 # Financial Tracker — Project Context
 
 > Living document. Update this file whenever significant work is done, new features are added, or decisions are made.  
-> Last updated: 2026-07-23 (session 3)
+> Last updated: 2026-12-04 (session 7)
 
 ---
 
@@ -85,7 +85,7 @@ financial-tracker/
 │   ├── slices/                # 24 Redux slices (auth, layouts, feature slices)
 │   ├── context/               # AuthContext.tsx (Supabase auth)
 │   ├── hooks/                 # useCategories.ts
-│   ├── lib/                   # supabase.ts, currency.ts
+│   ├── lib/                   # supabase.ts, currency.ts (multi-currency helpers), balances.ts
 │   ├── helpers/               # api_helper, firebase_helper, url_helper, fakebackend
 │   ├── locales/               # en, gr, it, ru, sp, ch, fr, ar JSON files
 │   └── assets/                # SCSS, images, fonts
@@ -147,6 +147,7 @@ financial-tracker/
   billing_date?: number     // credit cards only
   due_date?: number         // credit cards only
   last_four?: string        // card last 4 digits
+  currency: string          // 'PKR' | 'USD' | … — fixed once created (scripts/add-multi-currency.sql)
   is_archived: boolean
   created_at: timestamp
 }
@@ -166,6 +167,8 @@ financial-tracker/
         'emi_payment' | 'goal_contribution'
   category: string
   note: string
+  currency: string          // = account's currency, stamped by DB trigger on insert
+  to_amount?: number        // transfers between currencies: amount received, in the destination's currency
   trip?: string             // free-text trip tag, e.g. 'UK Nov 2026' (scripts/add-transaction-trip.sql)
   created_at: timestamp
 }
@@ -306,6 +309,19 @@ File: `src/Layouts/LayoutMenuData.tsx`
 ---
 
 ## Work Log
+
+### 2026-12-04 — Session 7 (requires manual SQL: `scripts/add-multi-currency.sql` — run BEFORE using this version)
+- **Multi-currency** — accounts/wallets/cards each have a currency; totals are shown **one line per currency, never converted** (Net worth: Rs. 300,000 · $ 500). No exchange-rate table.
+  - **Schema:** `accounts.currency` (not null, default PKR). `currency` on `transactions`, `loans`, `emis`, `settlements`, `recurring_rules`, `goals`, `bills`, `outings`, `budget_rules`. A `before insert` trigger (`stamp_currency_from_account` / `_from_transaction` for outings) fills it from the row's account when the app doesn't send it, so no insert can save a USD amount as PKR. `transactions.to_amount` for cross-currency transfers. Existing rows backfilled PKR.
+  - **Default currency:** `profiles.currency` (Profile page). New accounts start in it; `split_people.opening_balance` is in it. Hook: `src/hooks/useDefaultCurrency.ts`.
+  - **Helpers:** `src/lib/currency.ts` — `formatCurrency(amount, currency)`, `curOf(row)`, `sumByCurrency`, `addTo`, `mergeTotals`, `formatTotals`, `Totals` type. `<CurrencyTotals totals={…}/>` (`src/Components/Common/CurrencyTotals.tsx`) renders one line per currency. Any new aggregate must use these — never `reduce` amounts across rows of different currencies.
+  - **Transfers / ATM:** PKR → USD and USD → PKR. When the two accounts differ in currency the form asks "Amount received", shows the implied rate, saves it as `to_amount`; delete reverses the destination by `to_amount`.
+  - **Same-currency rule:** repaying a loan, paying an EMI, contributing to a goal, paying a card bill, confirming a recurring rule and settling a split only list accounts in that item's currency.
+  - **Splits:** person balance is per currency; settle picks a currency (loan-first allocation and FIFO pool only within it). Group outings without a transaction have a currency select.
+  - **Budget:** rules have a currency; only same-category **and** same-currency expenses count. The SQL widens a `(user_id, category, month)` unique constraint to include currency if one exists.
+  - **Forecast / Calendar / Dashboard:** every aggregate per currency; savings rate per currency.
+- **Recurring from Add Transaction** — "Next Due Date" defaulted to today, so the rule for a transaction just recorded showed as already due (looked like a duplicate). Now defaults to transaction date + one cycle (1/7/30 days, same as the Recurring page) unless edited.
+- Not yet tested live (no browser run); `tsc`, eslint and `npm run build` pass.
 
 ### 2026-11-17 — Session 6 (requires manual SQL: `scripts/add-transaction-trip.sql`)
 - **Trip tagging** — `transactions.trip` (nullable text). A tagged transaction still counts normally everywhere (balances, budget, category); the tag only adds a separate travel-spend view.

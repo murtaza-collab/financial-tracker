@@ -2,18 +2,19 @@ import React, { useEffect, useState } from 'react';
 import { Container, Row, Col, Card, CardBody, CardHeader, Button, Modal, ModalHeader, ModalBody, ModalFooter, Form, FormGroup, Label, Input, Alert, Badge, Spinner, Table, Nav, NavItem, NavLink } from 'reactstrap';
 import { supabase } from '../../lib/supabase';
 import { useAuth } from '../../context/AuthContext';
-import { formatCurrency } from '../../lib/currency';
+import { formatCurrency, curOf } from '../../lib/currency';
 import { balanceAfter, accountOptionLabel } from '../../lib/balances';
 import BreadCrumb from '../../Components/Common/BreadCrumb';
 import { useCategories } from '../../hooks/useCategories';
 
-interface Account { id: string; name: string; type: string; balance: number; credit_limit?: number; }
+interface Account { id: string; name: string; type: string; balance: number; credit_limit?: number; currency?: string; }
 interface RecurringRule {
   id: string; name: string; amount: number; type: string;
   account_id: string; category: string; note: string;
   frequency: string; interval_days: number; next_date: string;
   end_date: string; is_active: boolean;
   accounts?: { name: string };
+  currency?: string;
 }
 
 const TRANSACTION_TYPES = [
@@ -80,7 +81,7 @@ const Recurring = () => {
   const fetchData = async () => {
     setLoading(true);
     const [{ data: accData }, { data: rulesData, error: rulesError }] = await Promise.all([
-      supabase.from('accounts').select('id, name, type, balance, credit_limit')
+      supabase.from('accounts').select('id, name, type, balance, credit_limit, currency')
         .eq('user_id', user?.id).eq('is_archived', false).order('name', { ascending: true }),
       supabase.from('recurring_rules')
         .select('*')
@@ -122,6 +123,8 @@ const Recurring = () => {
         amount: Number(ruleAmount),
         type: ruleType,
         account_id: ruleAccount,
+        // A rule's amount is in its account's currency
+        currency: curOf(accounts.find(a => a.id === ruleAccount)),
         category: ruleCategory || null,
         note: ruleNote || null,
         frequency: ruleFrequency,
@@ -179,6 +182,7 @@ const Recurring = () => {
         amount,
         type: selectedRule.type,
         account_id: confirmAccount,
+        currency: curOf(selectedRule),
         category: selectedRule.category || null,
         note: confirmNote || selectedRule.name,
       });
@@ -218,6 +222,9 @@ const Recurring = () => {
     await supabase.from('recurring_rules').update({ is_active: false }).eq('id', ruleId);
     fetchData();
   };
+
+  const newRuleCurrency = curOf(accounts.find(a => a.id === ruleAccount));
+  const ruleCurrency = curOf(selectedRule);
 
   const getDaysOverdue = (dateStr: string) => {
     const due = parseLocalDate(dateStr); due.setHours(0, 0, 0, 0);
@@ -324,7 +331,7 @@ const Recurring = () => {
                                   {daysOverdue > 0 ? 'Overdue' : 'Due Today'}
                                 </Badge>
                               </td>
-                              <td className="text-end fw-semibold">{formatCurrency(rule.amount)}</td>
+                              <td className="text-end fw-semibold">{formatCurrency(rule.amount, curOf(rule))}</td>
                               <td className="text-center">
                                 <div className="d-flex justify-content-center gap-2">
                                   <Button color="success" size="sm" onClick={() => openConfirmModal(rule)}>
@@ -374,7 +381,7 @@ const Recurring = () => {
                             <td>{rule.accounts?.name || '—'}</td>
                             <td className="text-capitalize">{rule.frequency}</td>
                             <td>{parseLocalDate(rule.next_date).toLocaleDateString('en-PK', { day: '2-digit', month: 'short', year: 'numeric' })}</td>
-                            <td className="text-end fw-semibold">{formatCurrency(rule.amount)}</td>
+                            <td className="text-end fw-semibold">{formatCurrency(rule.amount, curOf(rule))}</td>
                             <td>
                               <Button color="soft-danger" size="sm" onClick={() => handleDeactivateRule(rule.id)}>
                                 <i className="ri-stop-circle-line me-1"></i> Stop
@@ -413,7 +420,7 @@ const Recurring = () => {
               </Col>
               <Col md={6}>
                 <FormGroup>
-                  <Label>Amount (PKR) <span className="text-danger">*</span></Label>
+                  <Label>Amount ({newRuleCurrency}) <span className="text-danger">*</span></Label>
                   <Input type="number" value={ruleAmount} onChange={e => setRuleAmount(e.target.value)} placeholder="0.00" />
                 </FormGroup>
               </Col>
@@ -495,7 +502,7 @@ const Recurring = () => {
               </div>
               <div className="d-flex justify-content-between mt-1">
                 <small className="text-muted">Default Amount</small>
-                <small className="fw-semibold">{formatCurrency(selectedRule.amount)}</small>
+                <small className="fw-semibold">{formatCurrency(selectedRule.amount, ruleCurrency)}</small>
               </div>
             </div>
           )}
@@ -505,7 +512,7 @@ const Recurring = () => {
               <Input type="date" value={confirmDate} onChange={e => setConfirmDate(e.target.value)} />
             </FormGroup>
             <FormGroup>
-              <Label>Amount (PKR) <span className="text-danger">*</span></Label>
+              <Label>Amount ({ruleCurrency}) <span className="text-danger">*</span></Label>
               <Input type="number" value={confirmAmount} onChange={e => setConfirmAmount(e.target.value)} />
               <small className="text-muted">Adjust if amount changed this month</small>
             </FormGroup>
@@ -513,7 +520,8 @@ const Recurring = () => {
               <Label>Account <span className="text-danger">*</span></Label>
               <Input type="select" value={confirmAccount} onChange={e => setConfirmAccount(e.target.value)}>
                 <option value="">Select account...</option>
-                {accounts.map(a => <option key={a.id} value={a.id}>{accountOptionLabel(a)}</option>)}
+                {/* Only accounts in the rule's currency, so the amount means the same thing */}
+                {accounts.filter(a => curOf(a) === ruleCurrency).map(a => <option key={a.id} value={a.id}>{accountOptionLabel(a)}</option>)}
               </Input>
             </FormGroup>
             <FormGroup>

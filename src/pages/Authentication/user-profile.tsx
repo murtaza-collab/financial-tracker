@@ -3,6 +3,7 @@ import { Container, Row, Col, Card, CardBody, CardHeader, Button, Form, FormGrou
 import { supabase } from '../../lib/supabase';
 import { useAuth } from '../../context/AuthContext';
 import BreadCrumb from '../../Components/Common/BreadCrumb';
+import { CURRENCIES, DEFAULT_CURRENCY, currencyInfo } from '../../lib/currency';
 
 const UserProfile = () => {
   const { user, signOut } = useAuth();
@@ -14,6 +15,7 @@ const UserProfile = () => {
   // Profile fields
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
+  const [currency, setCurrency] = useState(DEFAULT_CURRENCY);
 
   // Password fields
   const [newPassword, setNewPassword] = useState('');
@@ -42,12 +44,13 @@ const UserProfile = () => {
     setLoading(true);
     const { data } = await supabase
       .from('profiles')
-      .select('name, email')
+      .select('name, email, currency')
       .eq('id', user?.id)
       .single();
     if (data) {
       setName(data.name || user?.user_metadata?.name || '');
       setEmail(data.email || user?.email || '');
+      if (data.currency) setCurrency(String(data.currency).toUpperCase());
     }
     setLoading(false);
   };
@@ -58,7 +61,8 @@ const UserProfile = () => {
     setSuccess('');
     try {
       // Update profile table
-      await supabase.from('profiles').update({ name, email }).eq('id', user?.id);
+      const { error: pErr } = await supabase.from('profiles').update({ name, email, currency }).eq('id', user?.id);
+      if (pErr) throw pErr;
 
       // Update auth metadata
       await supabase.auth.updateUser({ data: { name } });
@@ -177,7 +181,7 @@ const UserProfile = () => {
                   </div>
                   <div className="d-flex justify-content-between py-2 border-bottom">
                     <small className="text-muted">Currency</small>
-                    <small className="fw-semibold">PKR (Rs.)</small>
+                    <small className="fw-semibold">{currency} ({currencyInfo(currency).symbol})</small>
                   </div>
                   <div className="d-flex justify-content-between py-2">
                     <small className="text-muted">Member Since</small>
@@ -240,6 +244,13 @@ const UserProfile = () => {
                         className="bg-light"
                       />
                       <small className="text-muted">Email cannot be changed</small>
+                    </FormGroup>
+                    <FormGroup>
+                      <Label>Default Currency</Label>
+                      <Input type="select" value={currency} onChange={e => setCurrency(e.target.value)}>
+                        {CURRENCIES.map(c => <option key={c.code} value={c.code}>{c.code} — {c.name} ({c.symbol})</option>)}
+                      </Input>
+                      <small className="text-muted">New accounts start in this currency. You can still add accounts and wallets in other currencies; existing accounts keep theirs.</small>
                     </FormGroup>
                     <Button color="success" onClick={handleUpdateProfile} disabled={saving}>
                       {saving && <Spinner size="sm" className="me-2" />}

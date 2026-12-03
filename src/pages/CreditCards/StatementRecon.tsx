@@ -4,7 +4,7 @@ import {
   Button, Spinner, Alert, Table, Badge, Input, FormGroup, Label,
 } from 'reactstrap';
 import { supabase } from '../../lib/supabase';
-import { formatCurrency } from '../../lib/currency';
+import { formatCurrency, curOf } from '../../lib/currency';
 import { extractLinesFromPDF } from '../../lib/pdfExtract';
 import { detectBankAndParse, SUPPORTED_BANKS } from '../../lib/statementParsers';
 import type { ParsedStatement, ParsedTransaction } from '../../lib/statementParsers';
@@ -21,6 +21,7 @@ const REPORT_EMAIL = 'murtazataiyeb92@gmail.com';
 interface CreditCard {
   id: string; name: string; bank_name: string; balance: number;
   credit_limit: number; last_four: string;
+  currency?: string;
 }
 
 type ReconStatus = 'matched' | 'other_account' | 'missing' | 'added' | 'credit';
@@ -156,6 +157,7 @@ const StatementRecon: React.FC<Props> = ({ card, userId, onClose, onDone }) => {
       await supabase.from('transactions').insert({
         user_id: userId,
         account_id: card.id,
+        currency: curOf(card),
         date: new Date(parsed.date).toISOString(),
         amount: parsed.amount,
         type: 'expense',
@@ -310,8 +312,8 @@ const StatementRecon: React.FC<Props> = ({ card, userId, onClose, onDone }) => {
                       <td className="fs-12" style={{ maxWidth: 260 }}>{tx.description}</td>
                       <td className="text-end text-nowrap fs-12">
                         {tx.isCredit
-                          ? <span className="text-success fw-semibold">+{formatCurrency(tx.amount)}</span>
-                          : formatCurrency(tx.amount)}
+                          ? <span className="text-success fw-semibold">+{formatCurrency(tx.amount, curOf(card))}</span>
+                          : formatCurrency(tx.amount, curOf(card))}
                       </td>
                       <td>
                         {tx.isCredit
@@ -375,8 +377,8 @@ const StatementRecon: React.FC<Props> = ({ card, userId, onClose, onDone }) => {
                       <td className="fs-12">{item.parsed.category}</td>
                       <td className="text-end text-nowrap fs-12">
                         {item.parsed.isCredit
-                          ? <span className="text-success">+{formatCurrency(item.parsed.amount)}</span>
-                          : formatCurrency(item.parsed.amount)}
+                          ? <span className="text-success">+{formatCurrency(item.parsed.amount, curOf(card))}</span>
+                          : formatCurrency(item.parsed.amount, curOf(card))}
                       </td>
                       <td className="text-center">
                         <Badge color={STATUS_COLOR[item.status]} pill className="fs-11">

@@ -2,13 +2,14 @@ import React, { useEffect, useState } from 'react';
 import { Container, Row, Col, Card, CardBody, CardHeader, Badge, Spinner, Table } from 'reactstrap';
 import { supabase } from '../../lib/supabase';
 import { useAuth } from '../../context/AuthContext';
-import { formatCurrency } from '../../lib/currency';
+import { formatCurrency, curOf, sumByCurrency, mergeTotals, totalsIsZero, Totals } from '../../lib/currency';
+import CurrencyTotals from '../../Components/Common/CurrencyTotals';
 import BreadCrumb from '../../Components/Common/BreadCrumb';
 
-interface EMI { id: string; loan_name: string; emi_amount: number; is_active: boolean; }
-interface Bill { id: string; due_date: string; statement_amount: number; total_paid: number; status: string; accounts?: { name: string }; }
-interface Loan { id: string; person_name: string; outstanding: number; due_date: string; direction: string; status: string; }
-interface Transaction { id: string; amount: number; type: string; category: string; date: string; }
+interface EMI { id: string; loan_name: string; emi_amount: number; is_active: boolean; currency?: string; }
+interface Bill { id: string; due_date: string; statement_amount: number; total_paid: number; status: string; accounts?: { name: string }; currency?: string; }
+interface Loan { id: string; person_name: string; outstanding: number; due_date: string; direction: string; status: string; currency?: string; }
+interface Transaction { id: string; amount: number; type: string; category: string; date: string; currency?: string; }
 
 const getMonthKey = (date: Date) =>
   `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
@@ -34,10 +35,10 @@ const Forecast = () => {
     const currentMonth = getMonthKey(new Date());
 
     const [{ data: emiData }, { data: billData }, { data: loanData }, { data: txData }] = await Promise.all([
-      supabase.from('emis').select('id, loan_name, emi_amount, is_active').eq('user_id', user?.id).eq('is_active', true),
+      supabase.from('emis').select('id, loan_name, emi_amount, is_active, currency').eq('user_id', user?.id).eq('is_active', true),
       supabase.from('bills').select('*, accounts!bills_account_id_fkey(name)').eq('user_id', user?.id).eq('month', currentMonth),
       supabase.from('loans').select('*').eq('user_id', user?.id).eq('status', 'active'),
-      supabase.from('transactions').select('id, amount, type, category, date')
+      supabase.from('transactions').select('id, amount, type, category, date, currency')
         .eq('user_id', user?.id)
         .eq('type', 'expense')
         .gte('date', new Date(new Date().getFullYear(), new Date().getMonth() - 2, 1).toISOString())
@@ -53,19 +54,23 @@ const Forecast = () => {
 
   useEffect(() => { fetchData(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Calculate average monthly spending by category (last 2 months)
+  // Calculate average monthly spending by category (last 2 months), per currency
   const avgSpending = () => {
-    const catMap: Record<string, number[]> = {};
+    const catMap: Record<string, { category: string; currency: string; total: number }> = {};
     transactions.forEach(tx => {
-      const month = tx.date.slice(0, 7);
-      if (!catMap[tx.category]) catMap[tx.category] = [];
-      catMap[tx.category].push(Number(tx.amount));
+      const key = `${tx.category}|${curOf(tx)}`;
+      if (!catMap[key]) catMap[key] = { category: tx.category, currency: curOf(tx), total: 0 };
+      catMap[key].total += Number(tx.amount);
     });
-    return Object.entries(catMap).map(([category, amounts]) => ({
-      category,
-      avg: amounts.reduce((s, a) => s + a, 0) / 2,
+    return Object.entries(catMap).map(([key, c]) => ({
+      key,
+      category: c.category,
+      currency: c.currency,
+      avg: c.total / 2,
     })).sort((a, b) => b.avg - a.avg);
   };
+
+  const unpaidBill = (b: Bill) => Math.max(0, (b.statement_amount || 0) - (b.total_paid || 0));
 
   // Build 3-month forecast
   const buildForecast = () => {
@@ -76,25 +81,26 @@ const Forecast = () => {
     });
 
     const avgExp = avgSpending();
-    const totalAvgExpenses = avgExp.reduce((s, c) => s + c.avg, 0);
-    const totalMonthlyEMI = emis.reduce((s, e) => s + Number(e.emi_amount), 0);
+    // Every figure is projected per currency — never converted or added across currencies
+    const totalAvgExpenses = sumByCurrency(avgExp, c => c.avg, c => c.currency);
+    const totalMonthlyEMI = sumByCurrency(emis, e => Number(e.emi_amount), curOf);
 
     return months.map((month, idx) => {
       const committed = totalMonthlyEMI;
 
       // Credit card bills due this month
-      const cardBillsDue = idx === 0
-        ? bills.filter(b => b.status !== 'paid').reduce((s, b) => s + Math.max(0, (b.statement_amount || 0) - (b.total_paid || 0)), 0)
-        : 0;
+      const cardBillsDue: Totals = idx === 0
+        ? sumByCurrency(bills.filter(b => b.status !== 'paid'), unpaidBill, curOf)
+        : {};
 
       // Loans due this month
-      const loansDue = loans.filter(l => {
+      const loansDue = sumByCurrency(loans.filter(l => {
         if (!l.due_date || l.direction !== 'taken') return false;
         return l.due_date.slice(0, 7) === month;
-      }).reduce((s, l) => s + Number(l.outstanding), 0);
+      }), l => Number(l.outstanding), curOf);
 
       const variableExpenses = totalAvgExpenses;
-      const total = committed + cardBillsDue + loansDue + variableExpenses;
+      const total = [cardBillsDue, loansDue, variableExpenses].reduce((t, x) => mergeTotals(t, x), committed);
 
       return { month, committed, cardBillsDue, loansDue, variableExpenses, total };
     });
@@ -102,9 +108,10 @@ const Forecast = () => {
 
   const forecast = buildForecast();
   const avgExp = avgSpending();
-  const totalMonthlyEMI = emis.reduce((s, e) => s + Number(e.emi_amount), 0);
-  const pendingCardBills = bills.filter(b => b.status !== 'paid').reduce((s, b) => s + Math.max(0, (b.statement_amount || 0) - (b.total_paid || 0)), 0);
+  const totalMonthlyEMI = sumByCurrency(emis, e => Number(e.emi_amount), curOf);
+  const pendingCardBills = sumByCurrency(bills.filter(b => b.status !== 'paid'), unpaidBill, curOf);
   const activeLoansToPayBack = loans.filter(l => l.direction === 'taken');
+  const multiCurrency = new Set(avgExp.map(c => c.currency)).size > 1;
 
   return (
     <React.Fragment>
@@ -124,7 +131,7 @@ const Forecast = () => {
                       <div className="d-flex justify-content-between">
                         <div>
                           <p className="text-muted mb-1">Monthly EMI Commitment</p>
-                          <h4 className="text-danger">{formatCurrency(totalMonthlyEMI)}</h4>
+                          <h4 className="text-danger"><CurrencyTotals totals={totalMonthlyEMI} primaryFirst /></h4>
                           <small className="text-muted">{emis.length} active loans</small>
                         </div>
                         <div className="avatar-sm"><span className="avatar-title bg-danger-subtle rounded-circle fs-3"><i className="ri-calendar-check-line text-danger"></i></span></div>
@@ -138,7 +145,7 @@ const Forecast = () => {
                       <div className="d-flex justify-content-between">
                         <div>
                           <p className="text-muted mb-1">Pending Card Bills</p>
-                          <h4 className="text-warning">{formatCurrency(pendingCardBills)}</h4>
+                          <h4 className="text-warning"><CurrencyTotals totals={pendingCardBills} primaryFirst /></h4>
                           <small className="text-muted">This month unpaid</small>
                         </div>
                         <div className="avatar-sm"><span className="avatar-title bg-warning-subtle rounded-circle fs-3"><i className="ri-bank-card-line text-warning"></i></span></div>
@@ -152,7 +159,7 @@ const Forecast = () => {
                       <div className="d-flex justify-content-between">
                         <div>
                           <p className="text-muted mb-1">Loans to Pay Back</p>
-                          <h4 className="text-danger">{formatCurrency(activeLoansToPayBack.reduce((s, l) => s + Number(l.outstanding), 0))}</h4>
+                          <h4 className="text-danger"><CurrencyTotals totals={sumByCurrency(activeLoansToPayBack, l => Number(l.outstanding), curOf)} primaryFirst /></h4>
                           <small className="text-muted">{activeLoansToPayBack.length} active</small>
                         </div>
                         <div className="avatar-sm"><span className="avatar-title bg-danger-subtle rounded-circle fs-3"><i className="ri-money-dollar-circle-line text-danger"></i></span></div>
@@ -180,27 +187,27 @@ const Forecast = () => {
                             <div className="mb-2">
                               <div className="d-flex justify-content-between py-1 border-bottom">
                                 <small className="text-muted">EMIs</small>
-                                <small className="fw-semibold text-danger">{formatCurrency(f.committed)}</small>
+                                <small className="fw-semibold text-danger text-end"><CurrencyTotals totals={f.committed} inline /></small>
                               </div>
-                              {f.cardBillsDue > 0 && (
+                              {!totalsIsZero(f.cardBillsDue) && (
                                 <div className="d-flex justify-content-between py-1 border-bottom">
                                   <small className="text-muted">Card Bills</small>
-                                  <small className="fw-semibold text-warning">{formatCurrency(f.cardBillsDue)}</small>
+                                  <small className="fw-semibold text-warning text-end"><CurrencyTotals totals={f.cardBillsDue} inline /></small>
                                 </div>
                               )}
-                              {f.loansDue > 0 && (
+                              {!totalsIsZero(f.loansDue) && (
                                 <div className="d-flex justify-content-between py-1 border-bottom">
                                   <small className="text-muted">Loan Repayments</small>
-                                  <small className="fw-semibold text-danger">{formatCurrency(f.loansDue)}</small>
+                                  <small className="fw-semibold text-danger text-end"><CurrencyTotals totals={f.loansDue} inline /></small>
                                 </div>
                               )}
                               <div className="d-flex justify-content-between py-1 border-bottom">
                                 <small className="text-muted">Avg Variable Expenses</small>
-                                <small className="fw-semibold">{formatCurrency(f.variableExpenses)}</small>
+                                <small className="fw-semibold text-end"><CurrencyTotals totals={f.variableExpenses} inline /></small>
                               </div>
                               <div className="d-flex justify-content-between py-2 mt-1">
                                 <span className="fw-semibold">Estimated Total</span>
-                                <span className="fw-semibold text-danger fs-15">{formatCurrency(f.total)}</span>
+                                <span className="fw-semibold text-danger fs-15 text-end"><CurrencyTotals totals={f.total} /></span>
                               </div>
                             </div>
                           </CardBody>
@@ -227,12 +234,12 @@ const Forecast = () => {
                         {emis.map(emi => (
                           <tr key={emi.id}>
                             <td>{emi.loan_name}</td>
-                            <td className="text-end text-danger fw-semibold">{formatCurrency(emi.emi_amount)}</td>
+                            <td className="text-end text-danger fw-semibold">{formatCurrency(emi.emi_amount, curOf(emi))}</td>
                           </tr>
                         ))}
                         <tr className="table-light">
                           <td className="fw-semibold">Total Monthly EMI</td>
-                          <td className="text-end fw-semibold text-danger">{formatCurrency(totalMonthlyEMI)}</td>
+                          <td className="text-end fw-semibold text-danger"><CurrencyTotals totals={totalMonthlyEMI} /></td>
                         </tr>
                       </tbody>
                     </Table>
@@ -257,14 +264,14 @@ const Forecast = () => {
                       </thead>
                       <tbody>
                         {avgExp.map(c => (
-                          <tr key={c.category}>
-                            <td>{c.category || 'Uncategorized'}</td>
-                            <td className="text-end fw-semibold">{formatCurrency(c.avg)}</td>
+                          <tr key={c.key}>
+                            <td>{c.category || 'Uncategorized'}{multiCurrency && <small className="text-muted ms-1">({c.currency})</small>}</td>
+                            <td className="text-end fw-semibold">{formatCurrency(c.avg, c.currency)}</td>
                           </tr>
                         ))}
                         <tr className="table-light">
                           <td className="fw-semibold">Total</td>
-                          <td className="text-end fw-semibold">{formatCurrency(avgExp.reduce((s, c) => s + c.avg, 0))}</td>
+                          <td className="text-end fw-semibold"><CurrencyTotals totals={sumByCurrency(avgExp, c => c.avg, c => c.currency)} /></td>
                         </tr>
                       </tbody>
                     </Table>

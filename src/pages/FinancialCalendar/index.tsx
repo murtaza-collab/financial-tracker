@@ -5,7 +5,7 @@ import dayGridPlugin from '@fullcalendar/daygrid';
 import listPlugin from '@fullcalendar/list';
 import { supabase } from '../../lib/supabase';
 import { useAuth } from '../../context/AuthContext';
-import { formatCurrency } from '../../lib/currency';
+import { formatCurrency, curOf } from '../../lib/currency';
 import BreadCrumb from '../../Components/Common/BreadCrumb';
 
 interface CalendarEvent {
@@ -18,6 +18,7 @@ interface CalendarEvent {
   extendedProps: {
     type: string;
     amount?: number;
+    currency?: string;
     description?: string;
   };
 }
@@ -54,7 +55,8 @@ const FinancialCalendar = () => {
           extendedProps: {
             type: 'Credit Card Bill',
             amount: bill.statement_amount || 0,
-            description: isPaid ? 'Paid ✓' : `Remaining: ${formatCurrency(Math.max(0, (bill.statement_amount || 0) - (bill.total_paid || 0)))}`,
+            currency: curOf(bill),
+            description: isPaid ? 'Paid ✓' : `Remaining: ${formatCurrency(Math.max(0, (bill.statement_amount || 0) - (bill.total_paid || 0)), curOf(bill))}`,
           },
         });
       }
@@ -63,7 +65,7 @@ const FinancialCalendar = () => {
     // EMI due dates
     const { data: emiPayments } = await supabase
       .from('emi_payments')
-      .select('*, emis!emi_payments_emi_id_fkey(loan_name, emi_amount)')
+      .select('*, emis!emi_payments_emi_id_fkey(loan_name, emi_amount, currency)')
       .eq('user_id', user?.id)
       .order('due_date', { ascending: true });
 
@@ -78,6 +80,7 @@ const FinancialCalendar = () => {
         extendedProps: {
           type: 'EMI Payment',
           amount: p.emis?.emi_amount || 0,
+          currency: curOf(p.emis),
           description: p.paid_date
             ? `Paid on ${new Date(p.paid_date).toLocaleDateString('en-PK', { day: '2-digit', month: 'short' })}`
             : 'Pending',
@@ -104,7 +107,8 @@ const FinancialCalendar = () => {
         extendedProps: {
           type: loan.direction === 'given' ? 'Loan to Receive' : 'Loan to Pay',
           amount: loan.outstanding,
-          description: `Outstanding: ${formatCurrency(loan.outstanding)}`,
+          currency: curOf(loan),
+          description: `Outstanding: ${formatCurrency(loan.outstanding, curOf(loan))}`,
         },
       });
     });
@@ -112,7 +116,7 @@ const FinancialCalendar = () => {
     // Recurring due dates
     const { data: recurringInstances } = await supabase
       .from('recurring_instances')
-      .select('*, recurring_rules(name, amount)')
+      .select('*, recurring_rules(name, amount, currency)')
       .eq('user_id', user?.id)
       .order('due_date', { ascending: true });
 
@@ -127,6 +131,7 @@ const FinancialCalendar = () => {
         extendedProps: {
           type: 'Recurring Transaction',
           amount: instance.recurring_rules?.amount || 0,
+          currency: curOf(instance.recurring_rules),
           description: instance.status === 'confirmed' ? 'Confirmed ✓' : instance.status === 'skipped' ? 'Skipped' : 'Pending confirmation',
         },
       });
@@ -144,6 +149,7 @@ const FinancialCalendar = () => {
       date: info.event.startStr,
       type: info.event.extendedProps.type,
       amount: info.event.extendedProps.amount,
+      currency: info.event.extendedProps.currency,
       description: info.event.extendedProps.description,
       color: info.event.backgroundColor,
     });
@@ -238,7 +244,7 @@ const FinancialCalendar = () => {
                     {selectedEvent.amount > 0 && (
                       <div className="d-flex justify-content-between mb-2">
                         <small className="text-muted">Amount</small>
-                        <small className="fw-semibold text-danger">{formatCurrency(selectedEvent.amount)}</small>
+                        <small className="fw-semibold text-danger">{formatCurrency(selectedEvent.amount, selectedEvent.currency)}</small>
                       </div>
                     )}
                     {selectedEvent.description && (

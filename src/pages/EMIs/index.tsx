@@ -4,16 +4,18 @@ import * as Yup from 'yup';
 import { useFormik } from 'formik';
 import { supabase } from '../../lib/supabase';
 import { useAuth } from '../../context/AuthContext';
-import { formatCurrency } from '../../lib/currency';
+import { formatCurrency, curOf, sumByCurrency } from '../../lib/currency';
+import CurrencyTotals from '../../Components/Common/CurrencyTotals';
 import { isCard, accountOptionLabel } from '../../lib/balances';
 import BreadCrumb from '../../Components/Common/BreadCrumb';
 
-interface Account { id: string; name: string; type: string; balance: number; credit_limit?: number; }
+interface Account { id: string; name: string; type: string; balance: number; credit_limit?: number; currency?: string; }
 interface EMI {
   id: string; loan_name: string; principal: number; emi_amount: number;
   start_date: string; tenure_months: number; account_id: string;
   interest_rate: number; paid_count: number; is_active: boolean;
   accounts?: { name: string };
+  currency?: string;
 }
 interface EMIPayment {
   id: string; emi_id: string; month: number; due_date: string;
@@ -41,7 +43,7 @@ const EMIs = () => {
   const fetchData = async () => {
     setLoading(true);
     const { data: accData } = await supabase
-      .from('accounts').select('id, name, type, balance, credit_limit')
+      .from('accounts').select('id, name, type, balance, credit_limit, currency')
       .eq('user_id', user?.id).eq('is_archived', false).order('name', { ascending: true });
 
     const { data: emiData } = await supabase
@@ -116,6 +118,7 @@ const EMIs = () => {
           start_date: values.start_date,
           tenure_months: Number(values.tenure_months),
           account_id: values.account_id,
+          currency: emiCurrency,
           interest_rate: Number(values.interest_rate) || null,
           paid_count: 0,
           is_active: true,
@@ -173,6 +176,7 @@ const EMIs = () => {
         emi_id: selectedEMI.id,
         category: 'EMI Payment',
         note: `${selectedEMI.loan_name} — Month ${selectedPayment.month}`,
+        currency: curOf(selectedEMI),
       }).select().single();
 
       // Debit account. A card installment plan is already blocked in the card's
@@ -218,11 +222,14 @@ const EMIs = () => {
 
   const activeEMIs = emis.filter(e => e.is_active);
   const completedEMIs = emis.filter(e => !e.is_active);
-  const totalMonthlyEMI = activeEMIs.reduce((s, e) => s + Number(e.emi_amount), 0);
-  const totalOutstanding = activeEMIs.reduce((s, e) => {
-    const remaining = e.tenure_months - e.paid_count;
-    return s + (remaining * e.emi_amount);
-  }, 0);
+  // One total per currency — never added across currencies
+  const totalMonthlyEMI = sumByCurrency(activeEMIs, e => Number(e.emi_amount), curOf);
+  const totalOutstanding = sumByCurrency(activeEMIs, e => (e.tenure_months - e.paid_count) * e.emi_amount, curOf);
+  // New EMI: in the selected account's currency
+  const emiAccount = accounts.find(a => a.id === emiForm.values.account_id);
+  const emiCurrency = emiAccount ? curOf(emiAccount) : curOf(accounts[0]);
+  // Paying an EMI moves money in its own currency only
+  const payAccounts = selectedEMI ? accounts.filter(a => curOf(a) === curOf(selectedEMI)) : accounts;
 
   const displayEMIs = activeTab === 'active' ? activeEMIs : completedEMIs;
 
@@ -251,7 +258,7 @@ const EMIs = () => {
                   <div className="d-flex justify-content-between">
                     <div>
                       <p className="text-muted mb-1">Monthly EMI Load</p>
-                      <h4 className="text-danger">{formatCurrency(totalMonthlyEMI)}</h4>
+                      <h4 className="text-danger"><CurrencyTotals totals={totalMonthlyEMI} primaryFirst /></h4>
                       <small className="text-muted">Every month committed</small>
                     </div>
                     <div className="avatar-sm"><span className="avatar-title bg-danger-subtle rounded-circle fs-3"><i className="ri-calendar-check-line text-danger"></i></span></div>
@@ -265,7 +272,7 @@ const EMIs = () => {
                   <div className="d-flex justify-content-between">
                     <div>
                       <p className="text-muted mb-1">Total Outstanding</p>
-                      <h4 className="text-warning">{formatCurrency(totalOutstanding)}</h4>
+                      <h4 className="text-warning"><CurrencyTotals totals={totalOutstanding} primaryFirst /></h4>
                       <small className="text-muted">All remaining EMIs</small>
                     </div>
                     <div className="avatar-sm"><span className="avatar-title bg-warning-subtle rounded-circle fs-3"><i className="ri-money-dollar-circle-line text-warning"></i></span></div>
@@ -331,7 +338,7 @@ const EMIs = () => {
                         <div>
                           <h5 className="mb-0">{emi.loan_name}</h5>
                           <small className="text-muted">
-                            {emi.accounts?.name} • {formatCurrency(emi.emi_amount)}/month • {emi.tenure_months} months
+                            {emi.accounts?.name} • {formatCurrency(emi.emi_amount, curOf(emi))}/month • {emi.tenure_months} months
                             {emi.interest_rate ? ` • ${emi.interest_rate}% p.a.` : ''}
                           </small>
                         </div>
@@ -354,7 +361,7 @@ const EMIs = () => {
                             </div>
                             <div className="d-flex justify-content-between mb-2">
                               <small className="text-muted">Amount paid</small>
-                              <small className="fw-semibold">{formatCurrency(emi.paid_count * emi.emi_amount)}</small>
+                              <small className="fw-semibold">{formatCurrency(emi.paid_count * emi.emi_amount, curOf(emi))}</small>
                             </div>
                             <Progress value={paidPct} color={paidPct >= 100 ? 'success' : 'primary'} style={{ height: 8 }} className="mb-1" />
                             <small className="text-muted">{paidPct.toFixed(0)}% complete</small>
@@ -363,11 +370,11 @@ const EMIs = () => {
                               <div className="mt-3 pt-2 border-top">
                                 <div className="d-flex justify-content-between">
                                   <small className="text-muted">Total payment</small>
-                                  <small>{formatCurrency(interestSplit.totalPayment)}</small>
+                                  <small>{formatCurrency(interestSplit.totalPayment, curOf(emi))}</small>
                                 </div>
                                 <div className="d-flex justify-content-between">
                                   <small className="text-muted">Total interest</small>
-                                  <small className="text-danger">{formatCurrency(interestSplit.totalInterest)}</small>
+                                  <small className="text-danger">{formatCurrency(interestSplit.totalInterest, curOf(emi))}</small>
                                 </div>
                               </div>
                             )}
@@ -378,7 +385,7 @@ const EMIs = () => {
                             <p className="text-muted mb-2 fs-12">Next Due</p>
                             {nextDue ? (
                               <>
-                                <h5 className="text-danger">{formatCurrency(emi.emi_amount)}</h5>
+                                <h5 className="text-danger">{formatCurrency(emi.emi_amount, curOf(emi))}</h5>
                                 <p className="text-muted fs-12 mb-1">
                                   Month {nextDue.month} of {emi.tenure_months}
                                 </p>
@@ -415,7 +422,7 @@ const EMIs = () => {
                                     <tr key={p.id}>
                                       <td className="fs-11">{p.month}</td>
                                       <td className="fs-11">{new Date(p.due_date).toLocaleDateString('en-PK', { day: '2-digit', month: 'short', year: 'numeric' })}</td>
-                                      <td className="fs-11 text-end">{formatCurrency(emi.emi_amount)}</td>
+                                      <td className="fs-11 text-end">{formatCurrency(emi.emi_amount, curOf(emi))}</td>
                                       <td className="fs-11 text-center">
                                         {p.paid_date ? (
                                           <Badge color="success" pill className="fs-10">✓ Paid</Badge>
@@ -465,7 +472,7 @@ const EMIs = () => {
             <Row>
               <Col md={6}>
                 <FormGroup>
-                  <Label>Principal Amount (PKR) <span className="text-danger">*</span></Label>
+                  <Label>Principal Amount ({emiCurrency}) <span className="text-danger">*</span></Label>
                   <Input
                     type="number" name="principal" placeholder="Total loan amount"
                     value={emiForm.values.principal}
@@ -476,7 +483,7 @@ const EMIs = () => {
               </Col>
               <Col md={6}>
                 <FormGroup>
-                  <Label>Monthly EMI (PKR) <span className="text-danger">*</span></Label>
+                  <Label>Monthly EMI ({emiCurrency}) <span className="text-danger">*</span></Label>
                   <Input
                     type="number" name="emi_amount" placeholder="Fixed monthly amount"
                     value={emiForm.values.emi_amount}
@@ -520,7 +527,7 @@ const EMIs = () => {
                     invalid={emiForm.touched.account_id && !!emiForm.errors.account_id}
                   >
                     <option value="">Select account...</option>
-                    {accounts.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
+                    {accounts.map(a => <option key={a.id} value={a.id}>{a.name} ({curOf(a)})</option>)}
                   </Input>
                 </FormGroup>
               </Col>
@@ -541,13 +548,13 @@ const EMIs = () => {
               <div className="bg-light rounded p-3">
                 <div className="d-flex justify-content-between">
                   <small className="text-muted">Total payment</small>
-                  <small className="fw-semibold">{formatCurrency(Number(emiForm.values.emi_amount) * Number(emiForm.values.tenure_months))}</small>
+                  <small className="fw-semibold">{formatCurrency(Number(emiForm.values.emi_amount) * Number(emiForm.values.tenure_months), emiCurrency)}</small>
                 </div>
                 {emiForm.values.principal && (
                   <div className="d-flex justify-content-between mt-1">
                     <small className="text-muted">Total interest</small>
                     <small className="fw-semibold text-danger">
-                      {formatCurrency((Number(emiForm.values.emi_amount) * Number(emiForm.values.tenure_months)) - Number(emiForm.values.principal))}
+                      {formatCurrency((Number(emiForm.values.emi_amount) * Number(emiForm.values.tenure_months)) - Number(emiForm.values.principal), emiCurrency)}
                     </small>
                   </div>
                 )}
@@ -581,7 +588,7 @@ const EMIs = () => {
               </div>
               <div className="d-flex justify-content-between mt-1">
                 <small className="text-muted">EMI Amount</small>
-                <small className="fw-semibold text-danger">{formatCurrency(selectedEMI.emi_amount)}</small>
+                <small className="fw-semibold text-danger">{formatCurrency(selectedEMI.emi_amount, curOf(selectedEMI))}</small>
               </div>
               <div className="d-flex justify-content-between mt-1">
                 <small className="text-muted">Due Date</small>
@@ -598,8 +605,11 @@ const EMIs = () => {
               <Label>Debit From <span className="text-danger">*</span></Label>
               <Input type="select" value={payAccount} onChange={e => setPayAccount(e.target.value)}>
                 <option value="">Select account...</option>
-                {accounts.map(a => <option key={a.id} value={a.id}>{accountOptionLabel(a)}</option>)}
+                {payAccounts.map(a => <option key={a.id} value={a.id}>{accountOptionLabel(a)}</option>)}
               </Input>
+              {selectedEMI && payAccounts.length === 0 && (
+                <small className="text-warning d-block mt-1">No {curOf(selectedEMI)} account yet — add one on Accounts first.</small>
+              )}
             </FormGroup>
           </Form>
         </ModalBody>

@@ -2,14 +2,17 @@ import React, { useEffect, useState } from 'react';
 import { Container, Row, Col, Card, CardBody, CardHeader, Button, Modal, ModalHeader, ModalBody, ModalFooter, Form, FormGroup, Label, Input, Alert, Badge, Spinner, Progress, Table } from 'reactstrap';
 import { supabase } from '../../lib/supabase';
 import { useAuth } from '../../context/AuthContext';
-import { formatCurrency } from '../../lib/currency';
+import { formatCurrency, curOf, sumByCurrency, mergeTotals, currencyInfo } from '../../lib/currency';
+import { useDefaultCurrency } from '../../hooks/useDefaultCurrency';
+import CurrencyTotals from '../../Components/Common/CurrencyTotals';
 import BreadCrumb from '../../Components/Common/BreadCrumb';
 import { useCategories } from '../../hooks/useCategories';
 
 interface BudgetRule {
-  id: string; category: string; monthly_limit: number; month: string;
+  id: string; category: string; monthly_limit: number; month: string; currency?: string;
 }
-interface SpendData { category: string; spent: number; }
+// Spend is kept per category AND per currency — a USD expense never counts against a PKR budget
+interface SpendData { category: string; currency: string; spent: number; }
 
 // Income categories can't be budgeted — hide them from the picker
 const INCOME_CATEGORIES = ['Salary', 'Freelance Income', 'Business Income', 'Reimbursement'];
@@ -35,6 +38,10 @@ const Budget = () => {
   const [editBudget, setEditBudget] = useState<BudgetRule | null>(null);
   const [category, setCategory] = useState('');
   const [limit, setLimit] = useState('');
+  const defaultCurrency = useDefaultCurrency(user?.id);
+  const [currency, setCurrency] = useState(defaultCurrency);
+  // Currencies the user holds accounts in (plus the default) — offered in the form
+  const [accountCurrencies, setAccountCurrencies] = useState<string[]>([]);
 
   document.title = 'Budget | Finance Portal';
 
@@ -58,7 +65,7 @@ const Budget = () => {
 
     const { data: txData } = await supabase
       .from('transactions')
-      .select('category, amount, type')
+      .select('category, amount, type, currency')
       .eq('user_id', user?.id)
       .eq('type', 'expense')
       .neq('is_personal', false)
@@ -67,13 +74,20 @@ const Budget = () => {
 
     if (budgetData) setBudgets(budgetData);
 
+    const { data: accData } = await supabase
+      .from('accounts').select('currency').eq('user_id', user?.id).eq('is_archived', false);
+    if (accData) setAccountCurrencies(Array.from(new Set(accData.map(curOf))));
+
     if (txData) {
-      const spendMap: Record<string, number> = {};
+      const spendMap: Record<string, SpendData> = {};
       txData.forEach(tx => {
         const cat = tx.category || 'Other';
-        spendMap[cat] = (spendMap[cat] || 0) + Number(tx.amount);
+        const cur = curOf(tx);
+        const key = `${cat}|${cur}`;
+        if (!spendMap[key]) spendMap[key] = { category: cat, currency: cur, spent: 0 };
+        spendMap[key].spent += Number(tx.amount);
       });
-      setSpending(Object.entries(spendMap).map(([category, spent]) => ({ category, spent })));
+      setSpending(Object.values(spendMap));
     }
 
     setLoading(false);
@@ -85,6 +99,7 @@ const Budget = () => {
     setEditBudget(budget || null);
     setCategory(budget?.category || '');
     setLimit(budget?.monthly_limit ? String(budget.monthly_limit) : '');
+    setCurrency(budget ? curOf(budget) : defaultCurrency);
     setError('');
     setModal(true);
   };
@@ -105,7 +120,8 @@ const Budget = () => {
           .eq('user_id', user?.id)
           .eq('category', category)
           .eq('month', selectedMonth)
-          .single();
+          .eq('currency', currency)
+          .maybeSingle();
 
         if (existing) {
           await supabase.from('budget_rules')
@@ -117,6 +133,7 @@ const Budget = () => {
             category,
             monthly_limit: Number(limit),
             month: selectedMonth,
+            currency,
           });
         }
       }
@@ -156,7 +173,8 @@ const Budget = () => {
         .eq('user_id', user?.id)
         .eq('category', b.category)
         .eq('month', selectedMonth)
-        .single();
+        .eq('currency', curOf(b))
+        .maybeSingle();
 
       if (!existing) {
         await supabase.from('budget_rules').insert({
@@ -164,33 +182,39 @@ const Budget = () => {
           category: b.category,
           monthly_limit: b.monthly_limit,
           month: selectedMonth,
+          currency: curOf(b),
         });
       }
     }
     fetchData();
   };
 
-  // Merge budgets with spending
-  const allCategories = Array.from(new Set([
-    ...budgets.map(b => b.category),
-    ...spending.map(s => s.category),
+  // Merge budgets with spending — one row per category per currency
+  const rowKeys = Array.from(new Set([
+    ...budgets.map(b => `${b.category}|${curOf(b)}`),
+    ...spending.map(s => `${s.category}|${s.currency}`),
   ]));
 
-  const mergedData = allCategories.map(cat => {
-    const budget = budgets.find(b => b.category === cat);
-    const spend = spending.find(s => s.category === cat);
+  const mergedData = rowKeys.map(key => {
+    const [cat, cur] = key.split('|');
+    const budget = budgets.find(b => b.category === cat && curOf(b) === cur);
+    const spend = spending.find(s => s.category === cat && s.currency === cur);
     const spent = spend?.spent || 0;
     const limit = budget?.monthly_limit || 0;
     const pct = limit > 0 ? Math.min(100, (spent / limit) * 100) : 0;
     const remaining = limit - spent;
-    return { category: cat, budget, spent, limit, pct, remaining };
+    return { key, category: cat, currency: cur, budget, spent, limit, pct, remaining };
   }).sort((a, b) => b.spent - a.spent);
+  const multiCurrency = new Set(mergedData.map(r => r.currency)).size > 1;
 
-  const totalBudgeted = budgets.reduce((s, b) => s + Number(b.monthly_limit), 0);
-  const totalSpent = spending.reduce((s, sp) => s + sp.spent, 0);
-  const unbudgetedSpend = spending
-    .filter(s => !budgets.find(b => b.category === s.category))
-    .reduce((s, sp) => s + sp.spent, 0);
+  const hasBudget = (s: SpendData) => !!budgets.find(b => b.category === s.category && curOf(b) === s.currency);
+  const totalBudgeted = sumByCurrency(budgets, b => Number(b.monthly_limit), curOf);
+  const totalSpent = sumByCurrency(spending, sp => sp.spent, sp => sp.currency);
+  const remainingBudget = mergeTotals(totalBudgeted, totalSpent, -1);
+  const unbudgetedSpend = sumByCurrency(spending.filter(s => !hasBudget(s)), sp => sp.spent, sp => sp.currency);
+  const overBudget = Object.entries(totalSpent).some(([c, v]) => v > (totalBudgeted[c] || 0));
+  const budgetedCurrencies = Object.keys(totalBudgeted).filter(c => totalBudgeted[c] > 0);
+  const currencyOptions = Array.from(new Set([defaultCurrency, ...accountCurrencies, currency]));
 
   const getBarColor = (pct: number) => {
     if (pct >= 100) return 'danger';
@@ -235,7 +259,7 @@ const Budget = () => {
                   <div className="d-flex justify-content-between">
                     <div>
                       <p className="text-muted mb-1">Total Budgeted</p>
-                      <h4 className="text-primary">{formatCurrency(totalBudgeted)}</h4>
+                      <h4 className="text-primary"><CurrencyTotals totals={totalBudgeted} primaryFirst /></h4>
                     </div>
                     <div className="avatar-sm"><span className="avatar-title bg-primary-subtle rounded-circle fs-3"><i className="ri-pie-chart-line text-primary"></i></span></div>
                   </div>
@@ -248,7 +272,7 @@ const Budget = () => {
                   <div className="d-flex justify-content-between">
                     <div>
                       <p className="text-muted mb-1">Total Spent</p>
-                      <h4 className={totalSpent > totalBudgeted ? 'text-danger' : 'text-warning'}>{formatCurrency(totalSpent)}</h4>
+                      <h4 className={overBudget ? 'text-danger' : 'text-warning'}><CurrencyTotals totals={totalSpent} primaryFirst /></h4>
                     </div>
                     <div className="avatar-sm"><span className="avatar-title bg-warning-subtle rounded-circle fs-3"><i className="ri-shopping-bag-line text-warning"></i></span></div>
                   </div>
@@ -261,8 +285,8 @@ const Budget = () => {
                   <div className="d-flex justify-content-between">
                     <div>
                       <p className="text-muted mb-1">Remaining Budget</p>
-                      <h4 className={totalBudgeted - totalSpent < 0 ? 'text-danger' : 'text-success'}>
-                        {formatCurrency(totalBudgeted - totalSpent)}
+                      <h4>
+                        <CurrencyTotals totals={remainingBudget} primaryFirst lineClassName={v => v < 0 ? 'text-danger' : 'text-success'} />
                       </h4>
                     </div>
                     <div className="avatar-sm"><span className="avatar-title bg-success-subtle rounded-circle fs-3"><i className="ri-wallet-line text-success"></i></span></div>
@@ -276,7 +300,7 @@ const Budget = () => {
                   <div className="d-flex justify-content-between">
                     <div>
                       <p className="text-muted mb-1">Unbudgeted Spend</p>
-                      <h4 className={unbudgetedSpend > 0 ? 'text-danger' : 'text-success'}>{formatCurrency(unbudgetedSpend)}</h4>
+                      <h4 className={Object.values(unbudgetedSpend).some(v => v > 0) ? 'text-danger' : 'text-success'}><CurrencyTotals totals={unbudgetedSpend} primaryFirst /></h4>
                       <small className="text-muted">Categories with no budget</small>
                     </div>
                     <div className="avatar-sm"><span className="avatar-title bg-danger-subtle rounded-circle fs-3"><i className="ri-error-warning-line text-danger"></i></span></div>
@@ -287,18 +311,24 @@ const Budget = () => {
           </Row>
 
           {/* Overall Progress */}
-          {totalBudgeted > 0 && (
+          {/* One bar per currency — usage is a ratio within a currency */}
+          {budgetedCurrencies.length > 0 && (
             <Card className="mb-4">
               <CardBody>
-                <div className="d-flex justify-content-between mb-2">
-                  <span className="fw-semibold">Overall Budget Usage</span>
-                  <span className="text-muted">{formatCurrency(totalSpent)} / {formatCurrency(totalBudgeted)}</span>
-                </div>
-                <Progress
-                  value={totalBudgeted > 0 ? Math.min(100, (totalSpent / totalBudgeted) * 100) : 0}
-                  color={getBarColor(totalBudgeted > 0 ? (totalSpent / totalBudgeted) * 100 : 0)}
-                  style={{ height: 12 }}
-                />
+                {budgetedCurrencies.map((c, i) => {
+                  const spent = totalSpent[c] || 0;
+                  const budgeted = totalBudgeted[c];
+                  const pct = (spent / budgeted) * 100;
+                  return (
+                    <div key={c} className={i > 0 ? 'mt-3' : ''}>
+                      <div className="d-flex justify-content-between mb-2">
+                        <span className="fw-semibold">Overall Budget Usage{budgetedCurrencies.length > 1 ? ` (${c})` : ''}</span>
+                        <span className="text-muted">{formatCurrency(spent, c)} / {formatCurrency(budgeted, c)}</span>
+                      </div>
+                      <Progress value={Math.min(100, pct)} color={getBarColor(pct)} style={{ height: 12 }} />
+                    </div>
+                  );
+                })}
               </CardBody>
             </Card>
           )}
@@ -333,21 +363,24 @@ const Budget = () => {
                     </thead>
                     <tbody>
                       {mergedData.map(row => (
-                        <tr key={row.category}>
-                          <td className="fw-semibold">{row.category}</td>
+                        <tr key={row.key}>
+                          <td className="fw-semibold">
+                            {row.category}
+                            {multiCurrency && <Badge color="light" className="text-body border ms-1">{row.currency}</Badge>}
+                          </td>
                           <td>
                             {row.limit > 0
-                              ? formatCurrency(row.limit)
+                              ? formatCurrency(row.limit, row.currency)
                               : <span className="text-muted fs-12">No budget set</span>
                             }
                           </td>
                           <td className={row.spent > 0 ? 'text-danger fw-semibold' : 'text-muted'}>
-                            {formatCurrency(row.spent)}
+                            {formatCurrency(row.spent, row.currency)}
                           </td>
                           <td>
                             {row.limit > 0 ? (
                               <span className={row.remaining < 0 ? 'text-danger fw-semibold' : 'text-success'}>
-                                {row.remaining < 0 ? `-${formatCurrency(Math.abs(row.remaining))}` : formatCurrency(row.remaining)}
+                                {row.remaining < 0 ? `-${formatCurrency(Math.abs(row.remaining), row.currency)}` : formatCurrency(row.remaining, row.currency)}
                               </span>
                             ) : '—'}
                           </td>
@@ -375,7 +408,10 @@ const Budget = () => {
                           <td>
                             <div className="d-flex gap-1">
                               <Button color="soft-primary" size="sm"
-                                onClick={() => row.budget ? openModal(row.budget) : openModal()}>
+                                onClick={() => {
+                                  if (row.budget) { openModal(row.budget); return; }
+                                  openModal(); setCategory(row.category); setCurrency(row.currency);
+                                }}>
                                 <i className="ri-edit-line"></i>
                               </Button>
                               {row.budget && (
@@ -416,7 +452,14 @@ const Budget = () => {
               </Input>
             </FormGroup>
             <FormGroup>
-              <Label>Monthly Limit (PKR) <span className="text-danger">*</span></Label>
+              <Label>Currency <span className="text-danger">*</span></Label>
+              <Input type="select" value={currency} onChange={e => setCurrency(e.target.value)} disabled={!!editBudget}>
+                {currencyOptions.map(c => <option key={c} value={c}>{c} — {currencyInfo(c).name}</option>)}
+              </Input>
+              <small className="text-muted">Only expenses in this currency count against this budget.</small>
+            </FormGroup>
+            <FormGroup>
+              <Label>Monthly Limit ({currency}) <span className="text-danger">*</span></Label>
               <Input
                 type="number" value={limit}
                 onChange={e => setLimit(e.target.value)}

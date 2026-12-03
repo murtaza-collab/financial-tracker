@@ -4,18 +4,21 @@ import * as Yup from 'yup';
 import { useFormik } from 'formik';
 import { supabase } from '../../lib/supabase';
 import { useAuth } from '../../context/AuthContext';
-import { formatCurrency } from '../../lib/currency';
+import { formatCurrency, curOf, sumByCurrency, CURRENCIES } from '../../lib/currency';
+import { useDefaultCurrency } from '../../hooks/useDefaultCurrency';
+import CurrencyTotals from '../../Components/Common/CurrencyTotals';
 import { balanceAfter, accountOptionLabel } from '../../lib/balances';
 import BreadCrumb from '../../Components/Common/BreadCrumb';
 import { useLocation } from 'react-router-dom';
 
-interface Account { id: string; name: string; type: string; balance: number; credit_limit?: number; }
+interface Account { id: string; name: string; type: string; balance: number; credit_limit?: number; currency?: string; }
 interface SplitPerson { id: string; name: string; }
 interface Loan {
   id: string; direction: string; person_name: string; principal: number;
   date: string; due_date: string; account_id: string; outstanding: number;
   status: string; notes: string;
   person_id: string | null;
+  currency?: string;
   monthly_installment?: number; repayment_start_date?: string;
 }
 interface LoanRepayment {
@@ -44,6 +47,9 @@ const Loans = () => {
   const [error, setError] = useState('');
 
   const [alreadyInBalance, setAlreadyInBalance] = useState(false);
+  // Currency of a loan with no account ("Already in my balance"); otherwise the account's
+  const defaultCurrency = useDefaultCurrency(user?.id);
+  const [loanCurrency, setLoanCurrency] = useState('');
   const [showScheduleForm, setShowScheduleForm] = useState(false);
   const [scheduleInstallment, setScheduleInstallment] = useState('');
   const [scheduleStartDate, setScheduleStartDate] = useState('');
@@ -72,7 +78,7 @@ useEffect(() => {
   const fetchData = async () => {
     setLoading(true);
     const { data: accData } = await supabase
-      .from('accounts').select('id, name, type, balance, credit_limit')
+      .from('accounts').select('id, name, type, balance, credit_limit, currency')
       .eq('user_id', user?.id).eq('is_archived', false).order('name', { ascending: true });
 
     const { data: loanData } = await supabase
@@ -127,6 +133,7 @@ useEffect(() => {
       setError('');
       try {
         const amount = Number(values.principal);
+        const currency = newLoanCurrency;
 
         if (!alreadyInBalance) {
           // Fresh balance at submit time — page state may be stale
@@ -142,6 +149,7 @@ useEffect(() => {
             account_id: values.account_id,
             category: values.direction === 'given' ? 'Loan Given' : 'Loan Received',
             note: `${values.direction === 'given' ? 'Lent to' : 'Borrowed from'} ${values.person_name}`,
+            currency,
           });
 
           if (acc) {
@@ -160,6 +168,7 @@ useEffect(() => {
           date: values.date,
           due_date: values.due_date || null,
           account_id: values.account_id || null,
+          currency,
           outstanding: amount,
           status: 'active',
           notes: values.notes || null,
@@ -186,6 +195,7 @@ useEffect(() => {
   const openLoanModal = () => {
     loanForm.resetForm();
     setAlreadyInBalance(false);
+    setLoanCurrency('');
     // With no Splits contacts yet there is nothing to pick, so go straight to free text
     setOtherPerson(people.length === 0);
     setError('');
@@ -307,6 +317,7 @@ useEffect(() => {
           account_id: repayAccount,
           category: 'Loan Repayment',
           note: repayNote || `Repayment ${selectedLoan.direction === 'given' ? 'from' : 'to'} ${selectedLoan.person_name}`,
+          currency: curOf(selectedLoan),
         }).select().single();
         txId = tx?.id || null;
 
@@ -348,8 +359,17 @@ useEffect(() => {
   const takenLoans = loans.filter(l => l.direction === 'taken');
   const activeGiven = givenLoans.filter(l => l.status === 'active');
   const activeTaken = takenLoans.filter(l => l.status === 'active');
-  const totalToReceive = activeGiven.reduce((s, l) => s + Number(l.outstanding), 0);
-  const totalToPayBack = activeTaken.reduce((s, l) => s + Number(l.outstanding), 0);
+  // One total per currency — never added across currencies
+  const totalToReceive = sumByCurrency(activeGiven, l => Number(l.outstanding), curOf);
+  const totalToPayBack = sumByCurrency(activeTaken, l => Number(l.outstanding), curOf);
+
+  // New loan: the account's currency, or the picked one when no account is used
+  const selectedLoanAccount = accounts.find(a => a.id === loanForm.values.account_id);
+  const newLoanCurrency = !alreadyInBalance && selectedLoanAccount
+    ? curOf(selectedLoanAccount)
+    : (loanCurrency || defaultCurrency);
+  // Repayments move money in the loan's own currency only
+  const repayAccounts = selectedLoan ? accounts.filter(a => curOf(a) === curOf(selectedLoan)) : accounts;
 
   const displayLoans = activeTab === 'given' ? givenLoans : takenLoans;
 
@@ -375,7 +395,7 @@ useEffect(() => {
                   <div className="d-flex justify-content-between">
                     <div>
                       <p className="text-muted mb-1">Money to Receive</p>
-                      <h4 className="text-success">{formatCurrency(totalToReceive)}</h4>
+                      <h4 className="text-success"><CurrencyTotals totals={totalToReceive} primaryFirst /></h4>
                       <small className="text-muted">{activeGiven.length} active loans given</small>
                     </div>
                     <div className="avatar-sm"><span className="avatar-title bg-success-subtle rounded-circle fs-3"><i className="ri-hand-coin-line text-success"></i></span></div>
@@ -389,7 +409,7 @@ useEffect(() => {
                   <div className="d-flex justify-content-between">
                     <div>
                       <p className="text-muted mb-1">Money to Pay Back</p>
-                      <h4 className="text-danger">{formatCurrency(totalToPayBack)}</h4>
+                      <h4 className="text-danger"><CurrencyTotals totals={totalToPayBack} primaryFirst /></h4>
                       <small className="text-muted">{activeTaken.length} active loans taken</small>
                     </div>
                     <div className="avatar-sm"><span className="avatar-title bg-danger-subtle rounded-circle fs-3"><i className="ri-money-dollar-circle-line text-danger"></i></span></div>
@@ -468,16 +488,16 @@ useEffect(() => {
                             <div className="mb-3">
                               <div className="d-flex justify-content-between mb-1">
                                 <small className="text-muted">Principal</small>
-                                <small className="fw-semibold">{formatCurrency(loan.principal)}</small>
+                                <small className="fw-semibold">{formatCurrency(loan.principal, curOf(loan))}</small>
                               </div>
                               <div className="d-flex justify-content-between mb-1">
                                 <small className="text-muted">Paid Back</small>
-                                <small className="fw-semibold text-success">{formatCurrency(paidAmount)}</small>
+                                <small className="fw-semibold text-success">{formatCurrency(paidAmount, curOf(loan))}</small>
                               </div>
                               <div className="d-flex justify-content-between mb-2">
                                 <small className="text-muted">Outstanding</small>
                                 <small className={`fw-semibold ${loan.outstanding > 0 ? 'text-danger' : 'text-success'}`}>
-                                  {loan.outstanding > 0 ? formatCurrency(loan.outstanding) : 'Fully Repaid ✓'}
+                                  {loan.outstanding > 0 ? formatCurrency(loan.outstanding, curOf(loan)) : 'Fully Repaid ✓'}
                                 </small>
                               </div>
                               <Progress value={paidPct} color={paidPct >= 100 ? 'success' : paidPct > 50 ? 'warning' : 'danger'} style={{ height: 6 }} />
@@ -515,7 +535,7 @@ useEffect(() => {
                                             <tr key={slot.num}>
                                               <td className="fs-11 text-muted" style={{ width: 24 }}>#{slot.num}</td>
                                               <td className="fs-11">{slot.date.toLocaleDateString('en-PK', { day: '2-digit', month: 'short', year: '2-digit' })}</td>
-                                              <td className="fs-11 text-end fw-semibold">{formatCurrency(slot.amount)}</td>
+                                              <td className="fs-11 text-end fw-semibold">{formatCurrency(slot.amount, curOf(loan))}</td>
                                               <td className="text-center" style={{ width: 80 }}>
                                                 {slot.status === 'paid'
                                                   ? <Badge color="success" pill className="fs-10">✓ Paid</Badge>
@@ -553,7 +573,7 @@ useEffect(() => {
                                           {loanRepayments.map(r => (
                                             <tr key={r.id}>
                                               <td className="fs-11">{new Date(r.date).toLocaleDateString('en-PK', { day: '2-digit', month: 'short' })}</td>
-                                              <td className="fs-11 text-end text-success fw-semibold">{formatCurrency(r.amount)}</td>
+                                              <td className="fs-11 text-end text-success fw-semibold">{formatCurrency(r.amount, curOf(loan))}</td>
                                             </tr>
                                           ))}
                                         </tbody>
@@ -642,7 +662,7 @@ useEffect(() => {
             <Row>
               <Col md={6}>
                 <FormGroup>
-                  <Label>Amount (PKR) <span className="text-danger">*</span></Label>
+                  <Label>Amount ({newLoanCurrency}) <span className="text-danger">*</span></Label>
                   <Input
                     type="number" name="principal" placeholder="0.00"
                     value={loanForm.values.principal}
@@ -677,7 +697,15 @@ useEffect(() => {
                 </label>
               </div>
               {alreadyInBalance ? (
-                <small className="text-muted">Only the loan record will be created. No balance or transaction changes.</small>
+                <>
+                  <small className="text-muted d-block mb-2">Only the loan record will be created. No balance or transaction changes.</small>
+                  <FormGroup className="mb-0">
+                    <Label>Currency</Label>
+                    <Input type="select" value={newLoanCurrency} onChange={e => setLoanCurrency(e.target.value)}>
+                      {CURRENCIES.map(c => <option key={c.code} value={c.code}>{c.code} — {c.name}</option>)}
+                    </Input>
+                  </FormGroup>
+                </>
               ) : (
                 <FormGroup className="mb-0">
                   <Label>{loanForm.values.direction === 'given' ? 'Paid From' : 'Received In'} <span className="text-danger">*</span></Label>
@@ -696,7 +724,7 @@ useEffect(() => {
               <Label>Notes</Label>
               <Input
                 type="textarea" name="notes" rows={2}
-                placeholder="e.g. Return in 3 months, monthly Rs. 5,000..."
+                placeholder="e.g. Return in 3 months, monthly 5,000..."
                 value={loanForm.values.notes} onChange={loanForm.handleChange}
               />
             </FormGroup>
@@ -719,7 +747,7 @@ useEffect(() => {
                   <Row>
                     <Col md={6}>
                       <FormGroup className="mb-2">
-                        <Label className="fs-13">Monthly Installment (PKR)</Label>
+                        <Label className="fs-13">Monthly Installment ({newLoanCurrency})</Label>
                         <Input
                           type="number"
                           placeholder="e.g. 5000"
@@ -744,7 +772,7 @@ useEffect(() => {
                       (new Date(loanForm.values.due_date).getTime() - new Date(scheduleStartDate).getTime())
                       / (1000 * 60 * 60 * 24 * 30)
                     ) + 1;
-                    return <small className="text-muted">{months} payment(s) × {formatCurrency(Number(scheduleInstallment))}</small>;
+                    return <small className="text-muted">{months} payment(s) × {formatCurrency(Number(scheduleInstallment), newLoanCurrency)}</small>;
                   })()}
                 </div>
               )}
@@ -775,11 +803,11 @@ useEffect(() => {
               </div>
               <div className="d-flex justify-content-between mt-1">
                 <small className="text-muted">Principal</small>
-                <small className="fw-semibold">{formatCurrency(selectedLoan.principal)}</small>
+                <small className="fw-semibold">{formatCurrency(selectedLoan.principal, curOf(selectedLoan))}</small>
               </div>
               <div className="d-flex justify-content-between mt-1">
                 <small className="text-muted">Outstanding</small>
-                <small className="fw-semibold text-danger">{formatCurrency(selectedLoan.outstanding)}</small>
+                <small className="fw-semibold text-danger">{formatCurrency(selectedLoan.outstanding, curOf(selectedLoan))}</small>
               </div>
             </div>
           )}
@@ -789,7 +817,7 @@ useEffect(() => {
               <Input type="date" value={repayDate} onChange={e => setRepayDate(e.target.value)} />
             </FormGroup>
             <FormGroup>
-              <Label>Amount (PKR) <span className="text-danger">*</span></Label>
+              <Label>Amount ({curOf(selectedLoan)}) <span className="text-danger">*</span></Label>
               <Input type="number" value={repayAmount} onChange={e => setRepayAmount(e.target.value)} />
             </FormGroup>
             <FormGroup check className="mb-3">
@@ -813,8 +841,11 @@ useEffect(() => {
                 <Label>{selectedLoan?.direction === 'given' ? 'Received In' : 'Paid From'} <span className="text-danger">*</span></Label>
                 <Input type="select" value={repayAccount} onChange={e => setRepayAccount(e.target.value)}>
                   <option value="">Select account...</option>
-                  {accounts.map(a => <option key={a.id} value={a.id}>{accountOptionLabel(a)}</option>)}
+                  {repayAccounts.map(a => <option key={a.id} value={a.id}>{accountOptionLabel(a)}</option>)}
                 </Input>
+                {repayAccounts.length === 0 && (
+                  <small className="text-warning d-block mt-1">No {curOf(selectedLoan)} account yet — add one on Accounts, or tick "Already paid".</small>
+                )}
               </FormGroup>
             )}
             <FormGroup>
@@ -844,7 +875,7 @@ useEffect(() => {
           <Row>
             <Col md={6}>
               <FormGroup>
-                <Label>Monthly Installment (PKR)</Label>
+                <Label>Monthly Installment ({curOf(scheduleLoan)})</Label>
                 <Input
                   type="number"
                   placeholder="e.g. 5000"
@@ -871,7 +902,7 @@ useEffect(() => {
             ) + 1;
             return (
               <div className="alert alert-info p-2 fs-13">
-                {months} payment(s) × {formatCurrency(Number(scheduleEditInstallment))} = {formatCurrency(months * Number(scheduleEditInstallment))}
+                {months} payment(s) × {formatCurrency(Number(scheduleEditInstallment), curOf(scheduleLoan))} = {formatCurrency(months * Number(scheduleEditInstallment), curOf(scheduleLoan))}
               </div>
             );
           })()}

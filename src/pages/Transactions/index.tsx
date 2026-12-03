@@ -4,18 +4,21 @@ import * as Yup from 'yup';
 import { useFormik } from 'formik';
 import { supabase } from '../../lib/supabase';
 import { useAuth } from '../../context/AuthContext';
-import { formatCurrency } from '../../lib/currency';
+import { formatCurrency, curOf, sumByCurrency, Totals } from '../../lib/currency';
+import CurrencyTotals from '../../Components/Common/CurrencyTotals';
 import { balanceAfter, isCard, accountOptionLabel } from '../../lib/balances';
 import BreadCrumb from '../../Components/Common/BreadCrumb';
 import DeleteModal from '../../Components/Common/DeleteModal';
 import { useCategories } from '../../hooks/useCategories';
 
-interface Account { id: string; name: string; type: string; balance: number; credit_limit?: number; }
+interface Account { id: string; name: string; type: string; balance: number; credit_limit?: number; currency?: string; }
 interface Transaction {
   id: string; date: string; amount: number; type: string;
   account_id: string; to_account_id?: string; category: string;
   note: string; accounts?: { name: string }; is_personal?: boolean;
   trip?: string | null;
+  currency?: string;
+  to_amount?: number | null; // transfers between currencies: amount that arrived, in the destination's currency
 }
 
 // The trip you're on is remembered so every new transaction is pre-tagged until you clear it
@@ -25,7 +28,7 @@ const writeActiveTrip = (trip: string) => {
   try { trip ? localStorage.setItem(ACTIVE_TRIP_KEY, trip) : localStorage.removeItem(ACTIVE_TRIP_KEY); } catch { /* storage unavailable */ }
 };
 
-interface TripSummary { total: number; count: number; from: string; to: string; byCategory: { category: string; total: number }[]; }
+interface TripSummary { total: Totals; count: number; from: string; to: string; byCategory: { category: string; total: Totals }[]; }
 
 const TRANSACTION_TYPES = [
   { value: 'expense', label: 'Expense' },
@@ -38,6 +41,14 @@ const TRANSACTION_TYPES = [
   { value: 'emi_payment', label: 'EMI Payment' },
   { value: 'goal_contribution', label: 'Goal Contribution' },
 ];
+
+// A recurring transaction recorded today next falls due one cycle later —
+// same intervals the Recurring page advances by (1 / 7 / 30 days)
+const nextDueAfter = (date: string, frequency: string) => {
+  const d = new Date(date + 'T00:00:00');
+  d.setDate(d.getDate() + (frequency === 'daily' ? 1 : frequency === 'weekly' ? 7 : 30));
+  return d.toLocaleDateString('en-CA');
+};
 
 const TYPE_COLORS: Record<string, string> = {
   expense: 'danger', income: 'success', transfer: 'info',
@@ -82,7 +93,8 @@ const Transactions = () => {
   // Recurring state
 const [recurringEnabled, setRecurringEnabled] = useState(false);
 const [recurringFrequency, setRecurringFrequency] = useState('monthly');
-const [recurringStartDate, setRecurringStartDate] = useState(new Date().toLocaleDateString('en-CA'));
+const [recurringStartDate, setRecurringStartDate] = useState(nextDueAfter(new Date().toLocaleDateString('en-CA'), 'monthly'));
+const [recurringDateTouched, setRecurringDateTouched] = useState(false);
 
   // On-behalf-of toggle (formerly "Not Mine / Family")
   const [isFamilyTx, setIsFamilyTx] = useState(false);
@@ -93,13 +105,16 @@ const [recurringStartDate, setRecurringStartDate] = useState(new Date().toLocale
   // Splits contact for the loan; '__other__' = typed name, not linked
   const [loanPersonId, setLoanPersonId] = useState('');
 
+  // Transfer between two currencies: what arrived in the destination account
+  const [toAmount, setToAmount] = useState('');
+
   document.title = 'Transactions | Finance Portal';
 
   const categories = useCategories(user?.id);
 
   const fetchAccounts = async () => {
     const { data } = await supabase
-      .from('accounts').select('id, name, type, balance, credit_limit')
+      .from('accounts').select('id, name, type, balance, credit_limit, currency')
       .eq('user_id', user?.id).eq('is_archived', false).order('name', { ascending: true });
     if (data) {
       setAccounts(data);
@@ -127,18 +142,21 @@ const [recurringStartDate, setRecurringStartDate] = useState(new Date().toLocale
   const fetchTripSummary = async (trip: string) => {
     if (!trip) { setTripSummary(null); return; }
     const { data } = await supabase
-      .from('transactions').select('amount, category, date')
+      .from('transactions').select('amount, category, date, currency')
       .eq('user_id', user?.id).eq('trip', trip).eq('type', 'expense');
     const rows = data || [];
-    const byCat: Record<string, number> = {};
-    rows.forEach(r => { const c = r.category || 'Uncategorised'; byCat[c] = (byCat[c] || 0) + Number(r.amount); });
+    // Per currency: a UK trip can be paid partly in GBP and partly in PKR
+    const byCat: Record<string, any[]> = {};
+    rows.forEach(r => { const c = r.category || 'Uncategorised'; (byCat[c] = byCat[c] || []).push(r); });
+    const sum = (list: any[]) => sumByCurrency(list, (r: any) => Number(r.amount), (r: any) => curOf(r));
+    const size = (t: Totals) => Object.values(t).reduce((a, v) => a + v, 0);
     const dates = rows.map(r => r.date).sort();
     setTripSummary({
-      total: rows.reduce((s, r) => s + Number(r.amount), 0),
+      total: sum(rows),
       count: rows.length,
       from: dates[0] || '',
       to: dates[dates.length - 1] || '',
-      byCategory: Object.entries(byCat).map(([category, total]) => ({ category, total })).sort((a, b) => b.total - a.total),
+      byCategory: Object.entries(byCat).map(([category, list]) => ({ category, total: sum(list) })).sort((a, b) => size(b.total) - size(a.total)),
     });
   };
 
@@ -214,8 +232,8 @@ const [recurringStartDate, setRecurringStartDate] = useState(new Date().toLocale
       const accType = (id: string) => freshAccounts?.find(a => a.id === id)?.type ?? '';
 
       // Reverse account balance(s) — undo the flow, i.e. apply it the other way
-      const undo = (id: string, flow: 'out' | 'in') =>
-        supabase.from('accounts').update({ balance: balanceAfter(bal(id), accType(id), flow, amount) }).eq('id', id);
+      const undo = (id: string, flow: 'out' | 'in', amt = amount) =>
+        supabase.from('accounts').update({ balance: balanceAfter(bal(id), accType(id), flow, amt) }).eq('id', id);
       // Card installment plans are already blocked in the card's outstanding, so paying one never moved it
       const cardEmi = tx.type === 'emi_payment' && isCard(accType(tx.account_id));
       if (['expense', 'loan_given', 'emi_payment', 'goal_contribution'].includes(tx.type) && !cardEmi) {
@@ -224,7 +242,8 @@ const [recurringStartDate, setRecurringStartDate] = useState(new Date().toLocale
         await undo(tx.account_id, 'out');
       } else if (['transfer', 'atm_withdrawal'].includes(tx.type)) {
         await undo(tx.account_id, 'in');
-        if (tx.to_account_id) await undo(tx.to_account_id, 'out');
+        // Between currencies, the destination received to_amount in its own currency
+        if (tx.to_account_id) await undo(tx.to_account_id, 'out', tx.to_amount != null ? Number(tx.to_amount) : amount);
       }
 
       // Reverse linked loan repayment (if this tx was logged as a repayment)
@@ -272,12 +291,14 @@ const [recurringStartDate, setRecurringStartDate] = useState(new Date().toLocale
   setSelectedPeople([]);
   setRecurringEnabled(false);
   setRecurringFrequency('monthly');
-  setRecurringStartDate(new Date().toLocaleDateString('en-CA'));
+  setRecurringStartDate(nextDueAfter(new Date().toLocaleDateString('en-CA'), 'monthly'));
+  setRecurringDateTouched(false);
   setIsFamilyTx(false);
   setOnBehalfPerson('');
   setLoanPersonName('');
   setLoanPersonId('');
   setTripInput(readActiveTrip());
+  setToAmount('');
   validation.resetForm();
 };
 
@@ -314,15 +335,27 @@ const [recurringStartDate, setRecurringStartDate] = useState(new Date().toLocale
         // Fetch fresh account data at submit time — avoids stale React state
         const accountIds = [values.account_id, values.to_account_id].filter(Boolean) as string[];
         const { data: freshAccs } = await supabase
-          .from('accounts').select('id, type, balance').in('id', accountIds);
+          .from('accounts').select('id, type, balance, currency').in('id', accountIds);
         const sourceAccount = freshAccs?.find(a => a.id === values.account_id);
         if (!sourceAccount) throw new Error('Account not found — please try again');
+        const destAccount = freshAccs?.find(a => a.id === values.to_account_id);
+        const currency = curOf(sourceAccount);
+
+        // PKR -> USD (or back): the destination is credited what actually arrived
+        const isMoving = ['transfer', 'atm_withdrawal'].includes(values.type);
+        const crossCurrency = isMoving && !!destAccount && curOf(destAccount) !== currency;
+        const received = crossCurrency ? Number(toAmount) : amount;
+        if (crossCurrency && !(received > 0)) {
+          throw new Error(`Enter the amount received in ${curOf(destAccount)}`);
+        }
 
         // Insert transaction
         const { data: tx, error: txError } = await supabase.from('transactions').insert({
           user_id: user?.id,
           date: new Date(values.date).toISOString(),
           amount,
+          currency,
+          ...(crossCurrency && { to_amount: received }),
           type: values.type,
           account_id: values.account_id,
           to_account_id: values.to_account_id || null,
@@ -335,9 +368,8 @@ const [recurringStartDate, setRecurringStartDate] = useState(new Date().toLocale
 
         // Update account balances
         // Credit cards move the opposite way to bank/cash — see lib/balances
-        const apply = (acc: { id: string; type: string; balance: number }, flow: 'out' | 'in') =>
-          supabase.from('accounts').update({ balance: balanceAfter(acc.balance, acc.type, flow, amount) }).eq('id', acc.id);
-        const destAccount = freshAccs?.find(a => a.id === values.to_account_id);
+        const apply = (acc: { id: string; type: string; balance: number }, flow: 'out' | 'in', amt = amount) =>
+          supabase.from('accounts').update({ balance: balanceAfter(acc.balance, acc.type, flow, amt) }).eq('id', acc.id);
         // Card installment plans are already blocked in the card's outstanding
         const cardEmi = values.type === 'emi_payment' && isCard(sourceAccount.type);
         if (['expense', 'loan_given', 'emi_payment', 'goal_contribution'].includes(values.type) && !cardEmi) {
@@ -346,7 +378,7 @@ const [recurringStartDate, setRecurringStartDate] = useState(new Date().toLocale
           await apply(sourceAccount, 'in');
         } else if (['transfer', 'atm_withdrawal'].includes(values.type)) {
           await apply(sourceAccount, 'out');
-          if (destAccount) await apply(destAccount, 'in');
+          if (destAccount) await apply(destAccount, 'in', received);
         }
 
         // Create loan record for loan_given / loan_received
@@ -358,6 +390,7 @@ const [recurringStartDate, setRecurringStartDate] = useState(new Date().toLocale
             // Linked contacts roll the loan into their Splits balance
             person_id: loanPersonId && loanPersonId !== '__other__' ? loanPersonId : null,
             principal: amount,
+            currency,
             date: new Date(values.date).toLocaleDateString('en-CA'),
             due_date: null,
             account_id: values.account_id,
@@ -425,6 +458,7 @@ const [recurringStartDate, setRecurringStartDate] = useState(new Date().toLocale
             user_id: user?.id,
             name: values.note || values.category || 'Recurring Transaction',
             amount,
+            currency,
             type: values.type,
             account_id: values.account_id,
             category: values.category || null,
@@ -451,6 +485,13 @@ const [recurringStartDate, setRecurringStartDate] = useState(new Date().toLocale
   });
 
   const txType = validation.values.type;
+
+  // Keep the next due date one cycle after this transaction unless the user picked one
+  useEffect(() => {
+    if (!recurringDateTouched && validation.values.date) {
+      setRecurringStartDate(nextDueAfter(validation.values.date, recurringFrequency));
+    }
+  }, [validation.values.date, recurringFrequency, recurringDateTouched]); // eslint-disable-line react-hooks/exhaustive-deps
   const needsToAccount = ['transfer', 'atm_withdrawal'].includes(txType);
   const toAccountLabel: Record<string, string> = {
     transfer: 'Transfer To',
@@ -460,8 +501,24 @@ const [recurringStartDate, setRecurringStartDate] = useState(new Date().toLocale
     ? cashAccounts
     : accounts.filter(a => a.id !== validation.values.account_id);
 
-  const totalIn = transactions.filter(t => ['income', 'reimbursement_received', 'loan_received'].includes(t.type)).reduce((s, t) => s + Number(t.amount), 0);
-  const totalOut = transactions.filter(t => ['expense', 'loan_given', 'emi_payment', 'goal_contribution'].includes(t.type)).reduce((s, t) => s + Number(t.amount), 0);
+  const selectedAccount = accounts.find(a => a.id === validation.values.account_id);
+  const selectedToAccount = accounts.find(a => a.id === validation.values.to_account_id);
+  const formCurrency = selectedAccount ? curOf(selectedAccount) : '';
+  const crossCurrency = needsToAccount && !!selectedAccount && !!selectedToAccount && curOf(selectedAccount) !== curOf(selectedToAccount);
+  const rateHint = crossCurrency && Number(validation.values.amount) > 0 && Number(toAmount) > 0
+    ? (() => {
+        const a = Number(validation.values.amount), b = Number(toAmount);
+        // Show the rate as 1 of the stronger currency = n of the other
+        return a >= b
+          ? `1 ${curOf(selectedToAccount)} = ${(a / b).toLocaleString('en-PK', { maximumFractionDigits: 4 })} ${curOf(selectedAccount)}`
+          : `1 ${curOf(selectedAccount)} = ${(b / a).toLocaleString('en-PK', { maximumFractionDigits: 4 })} ${curOf(selectedToAccount)}`;
+      })()
+    : '';
+  const accountCurrency = (id?: string) => curOf(accounts.find(a => a.id === id));
+
+  // Per currency — this view can mix PKR and USD accounts
+  const totalIn = sumByCurrency(transactions.filter(t => ['income', 'reimbursement_received', 'loan_received'].includes(t.type)), t => Number(t.amount), curOf);
+  const totalOut = sumByCurrency(transactions.filter(t => ['expense', 'loan_given', 'emi_payment', 'goal_contribution'].includes(t.type)), t => Number(t.amount), curOf);
 
   return (
     <React.Fragment>
@@ -476,7 +533,7 @@ const [recurringStartDate, setRecurringStartDate] = useState(new Date().toLocale
                   <div className="d-flex justify-content-between">
                     <div>
                       <p className="text-muted mb-1">Money In (This View)</p>
-                      <h4 className="text-success">{formatCurrency(totalIn)}</h4>
+                      <h4 className="text-success"><CurrencyTotals totals={totalIn} primaryFirst /></h4>
                     </div>
                     <div className="avatar-sm"><span className="avatar-title bg-success-subtle rounded-circle fs-3"><i className="ri-arrow-down-circle-line text-success"></i></span></div>
                   </div>
@@ -489,7 +546,7 @@ const [recurringStartDate, setRecurringStartDate] = useState(new Date().toLocale
                   <div className="d-flex justify-content-between">
                     <div>
                       <p className="text-muted mb-1">Money Out (This View)</p>
-                      <h4 className="text-danger">{formatCurrency(totalOut)}</h4>
+                      <h4 className="text-danger"><CurrencyTotals totals={totalOut} primaryFirst /></h4>
                     </div>
                     <div className="avatar-sm"><span className="avatar-title bg-danger-subtle rounded-circle fs-3"><i className="ri-arrow-up-circle-line text-danger"></i></span></div>
                   </div>
@@ -517,7 +574,7 @@ const [recurringStartDate, setRecurringStartDate] = useState(new Date().toLocale
                 <div className="d-flex justify-content-between align-items-start flex-wrap gap-3">
                   <div>
                     <p className="text-muted mb-1"><i className="ri-flight-takeoff-line me-1"></i>Trip spend — {filterTrip}</p>
-                    <h3 className="text-primary mb-1">{formatCurrency(tripSummary.total)}</h3>
+                    <h3 className="text-primary mb-1"><CurrencyTotals totals={tripSummary.total} primaryFirst /></h3>
                     <small className="text-muted">
                       {tripSummary.count} expense{tripSummary.count === 1 ? '' : 's'}
                       {tripSummary.from && ` · ${new Date(tripSummary.from).toLocaleDateString('en-PK', { day: '2-digit', month: 'short' })} – ${new Date(tripSummary.to).toLocaleDateString('en-PK', { day: '2-digit', month: 'short', year: 'numeric' })}`}
@@ -528,7 +585,7 @@ const [recurringStartDate, setRecurringStartDate] = useState(new Date().toLocale
                       {tripSummary.byCategory.map(c => (
                         <div key={c.category} className="border rounded px-3 py-2">
                           <small className="text-muted d-block">{c.category}</small>
-                          <span className="fw-semibold">{formatCurrency(c.total)}</span>
+                          <span className="fw-semibold"><CurrencyTotals totals={c.total} inline /></span>
                         </div>
                       ))}
                     </div>
@@ -608,7 +665,12 @@ const [recurringStartDate, setRecurringStartDate] = useState(new Date().toLocale
                             <td>{tx.category || '—'}</td>
                             <td className="text-muted">{tx.note || '—'}</td>
                             <td className={`text-end fw-semibold ${isIn ? 'text-success' : 'text-danger'}`}>
-                              {isIn ? '+' : '-'}{formatCurrency(tx.amount)}
+                              {isIn ? '+' : '-'}{formatCurrency(tx.amount, curOf(tx))}
+                              {tx.to_amount != null && tx.to_account_id && (
+                                <small className="d-block text-muted fw-normal">
+                                  → {formatCurrency(tx.to_amount, accountCurrency(tx.to_account_id))} received
+                                </small>
+                              )}
                             </td>
                             <td className="text-end">
                               <button
@@ -666,7 +728,7 @@ const [recurringStartDate, setRecurringStartDate] = useState(new Date().toLocale
         <ModalBody>
           {tagTx && (
             <p className="text-muted fs-13 mb-2">
-              {formatCurrency(tagTx.amount)} · {tagTx.category || tagTx.note || 'Transaction'}
+              {formatCurrency(tagTx.amount, curOf(tagTx))} · {tagTx.category || tagTx.note || 'Transaction'}
             </p>
           )}
           <Input
@@ -704,7 +766,7 @@ const [recurringStartDate, setRecurringStartDate] = useState(new Date().toLocale
               </Col>
               <Col md={6}>
                 <FormGroup>
-                  <Label>Amount (PKR) <span className="text-danger">*</span></Label>
+                  <Label>Amount{formCurrency && ` (${formCurrency})`} <span className="text-danger">*</span></Label>
                   <Input
                     type="number" name="amount" placeholder="0.00"
                     value={validation.values.amount}
@@ -771,12 +833,7 @@ const [recurringStartDate, setRecurringStartDate] = useState(new Date().toLocale
                 <option value="">Select account...</option>
                 {accounts
                   .filter(a => txType === 'atm_withdrawal' ? ['bank_savings', 'bank_current'].includes(a.type) : true)
-                  .map(a => {
-                    const display = a.type === 'credit_card'
-                      ? `Available: ${formatCurrency((a.credit_limit ?? 0) - a.balance)}`
-                      : formatCurrency(a.balance);
-                    return <option key={a.id} value={a.id}>{a.name} — {display}</option>;
-                  })
+                  .map(a => <option key={a.id} value={a.id}>{accountOptionLabel(a)}</option>)
                 }
               </Input>
               {validation.touched.account_id && validation.errors.account_id && <FormFeedback>{validation.errors.account_id}</FormFeedback>}
@@ -795,6 +852,22 @@ const [recurringStartDate, setRecurringStartDate] = useState(new Date().toLocale
                   {toAccountOptions.map(a => <option key={a.id} value={a.id}>{accountOptionLabel(a)}</option>)}
                 </Input>
                 {validation.touched.to_account_id && validation.errors.to_account_id && <FormFeedback>{validation.errors.to_account_id}</FormFeedback>}
+              </FormGroup>
+            )}
+
+            {crossCurrency && (
+              <FormGroup className="border rounded p-3 bg-light">
+                <Label>Amount received ({curOf(selectedToAccount)}) <span className="text-danger">*</span></Label>
+                <Input
+                  type="number" placeholder="0.00"
+                  value={toAmount}
+                  onChange={e => setToAmount(e.target.value)}
+                />
+                <small className="text-muted d-block mt-1">
+                  {Number(validation.values.amount) > 0 && Number(toAmount) > 0
+                    ? <>You send <b>{formatCurrency(Number(validation.values.amount), curOf(selectedAccount))}</b> → you get <b>{formatCurrency(Number(toAmount), curOf(selectedToAccount))}</b> · {rateHint}</>
+                    : `${selectedAccount?.name} is in ${curOf(selectedAccount)} and ${selectedToAccount?.name} is in ${curOf(selectedToAccount)}. Enter what actually arrived — this records the rate you got.`}
+                </small>
               </FormGroup>
             )}
 
@@ -936,13 +1009,13 @@ const [recurringStartDate, setRecurringStartDate] = useState(new Date().toLocale
                             <div className="d-flex justify-content-between">
                               <small className="text-muted">Per person share</small>
                               <small className="fw-semibold text-primary">
-                                {formatCurrency(Number(validation.values.amount) / (selectedPeople.length + 1))}
+                                {formatCurrency(Number(validation.values.amount) / (selectedPeople.length + 1), formCurrency)}
                               </small>
                             </div>
                             <div className="d-flex justify-content-between">
                               <small className="text-muted">To recover from others</small>
                               <small className="fw-semibold text-warning">
-                                {formatCurrency(Number(validation.values.amount) - (Number(validation.values.amount) / (selectedPeople.length + 1)))}
+                                {formatCurrency(Number(validation.values.amount) - (Number(validation.values.amount) / (selectedPeople.length + 1)), formCurrency)}
                               </small>
                             </div>
                           </div>
@@ -984,11 +1057,11 @@ const [recurringStartDate, setRecurringStartDate] = useState(new Date().toLocale
         <Col md={6}>
           <FormGroup className="mb-2">
             <Label className="fs-12">Next Due Date</Label>
-            <Input type="date" value={recurringStartDate} onChange={e => setRecurringStartDate(e.target.value)} />
+            <Input type="date" value={recurringStartDate} onChange={e => { setRecurringStartDate(e.target.value); setRecurringDateTouched(true); }} />
           </FormGroup>
         </Col>
       </Row>
-      <small className="text-muted">This will appear in Recurring page for confirmation each cycle.</small>
+      <small className="text-muted">This one is saved now. The next one shows on the Recurring page on its due date for you to confirm.</small>
     </div>
   )}
 </div>

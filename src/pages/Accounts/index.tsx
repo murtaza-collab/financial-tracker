@@ -4,7 +4,9 @@ import * as Yup from 'yup';
 import { useFormik } from 'formik';
 import { supabase } from '../../lib/supabase';
 import { useAuth } from '../../context/AuthContext';
-import { formatCurrency } from '../../lib/currency';
+import { formatCurrency, CURRENCIES, curOf, sumByCurrency, currenciesIn, Totals } from '../../lib/currency';
+import { useDefaultCurrency } from '../../hooks/useDefaultCurrency';
+import CurrencyTotals from '../../Components/Common/CurrencyTotals';
 import BreadCrumb from '../../Components/Common/BreadCrumb';
 
 interface Account {
@@ -18,6 +20,7 @@ interface Account {
   due_date?: number;
   last_four?: string;
   is_archived: boolean;
+  currency?: string;
 }
 
 const accountTypeLabels: Record<string, string> = {
@@ -83,6 +86,7 @@ const Accounts = () => {
   const [editAccount, setEditAccount] = useState<Account | null>(null);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
+  const defaultCurrency = useDefaultCurrency(user?.id);
 
   document.title = 'Accounts | Finance Portal';
 
@@ -123,6 +127,7 @@ const Accounts = () => {
       name: editAccount?.name || '',
       bank_name: editAccount?.bank_name || '',
       type: editAccount?.type || 'bank_savings',
+      currency: editAccount ? curOf(editAccount) : defaultCurrency,
       balance: editAccount?.balance ?? 0,
       credit_limit: editAccount?.credit_limit ?? '',
       available_limit: editAccount?.type === 'credit_card' && editAccount.credit_limit != null
@@ -175,6 +180,8 @@ const Accounts = () => {
         name: values.name,
         bank_name: values.bank_name || null,
         type: values.type,
+        // Currency is fixed once the account exists: its past amounts are in it
+        ...(!editAccount && { currency: values.currency }),
         // For credit cards, outstanding is derived: limit − available
         balance: values.type === 'credit_card'
           ? Number(values.credit_limit) - Number(values.available_limit)
@@ -205,14 +212,23 @@ const Accounts = () => {
   const bankAccounts = accounts.filter(a => a.type !== 'credit_card');
   const creditCards = accounts.filter(a => a.type === 'credit_card');
 
-  const totalBalance = bankAccounts.reduce((sum, a) => sum + Number(a.balance), 0);
+  // One total per currency — amounts in different currencies are never added
+  const totalBalance = sumByCurrency(bankAccounts, a => Number(a.balance), curOf);
 
   // Outstanding = credit cards only (loans/EMIs live on their own pages)
-  const totalCreditOutstanding = creditCards.reduce((sum, a) => sum + Number(a.balance), 0);
+  const totalCreditOutstanding = sumByCurrency(creditCards, a => Number(a.balance), curOf);
   const cardsWithLimit = creditCards.filter(a => a.credit_limit != null);
-  const totalCreditLimit = cardsWithLimit.reduce((sum, a) => sum + Number(a.credit_limit), 0);
-  const totalAvailableLimit = cardsWithLimit.reduce((sum, a) => sum + Number(a.credit_limit) - Number(a.balance), 0);
-  const utilization = totalCreditLimit > 0 ? (totalCreditOutstanding / totalCreditLimit) * 100 : 0;
+  const totalCreditLimit = sumByCurrency(cardsWithLimit, a => Number(a.credit_limit), curOf);
+  const totalAvailableLimit = sumByCurrency(cardsWithLimit, a => Number(a.credit_limit) - Number(a.balance), curOf);
+  const limitedOutstanding = sumByCurrency(cardsWithLimit, a => Number(a.balance), curOf);
+  // Utilization is a ratio, so it is worked out per currency
+  const utilizationByCurrency: Totals = {};
+  Object.entries(totalCreditLimit).forEach(([c, limit]) => {
+    if (limit > 0) utilizationByCurrency[c] = ((limitedOutstanding[c] || 0) / limit) * 100;
+  });
+  const utilization = Math.max(0, ...Object.values(utilizationByCurrency));
+  const multiCurrency = currenciesIn(accounts).length > 1;
+  const anyNegative = (t: Totals) => Object.values(t).some(v => v < 0);
 
   const renderStat = (label: string, value: React.ReactNode, icon: string, color: string, valueClass = '') => (
     <Card className="card-animate mb-0 h-100">
@@ -247,9 +263,14 @@ const Accounts = () => {
                 <h6 className="mb-0">{account.name}</h6>
                 <small className="text-muted">{account.bank_name || accountTypeLabels[account.type]}</small>
               </div>
-              <Badge color={accountTypeColors[account.type]} pill>
-                {accountTypeLabels[account.type]}
-              </Badge>
+              <div className="d-flex flex-column align-items-end gap-1">
+                <Badge color={accountTypeColors[account.type]} pill>
+                  {accountTypeLabels[account.type]}
+                </Badge>
+                {(multiCurrency || curOf(account) !== defaultCurrency) && (
+                  <Badge color="light" className="text-body border">{curOf(account)}</Badge>
+                )}
+              </div>
             </div>
 
             <div className="mb-3">
@@ -257,13 +278,13 @@ const Accounts = () => {
                 {isCard ? 'Outstanding Balance' : 'Current Balance'}
               </p>
               <h5 className={isCard ? 'text-danger' : 'text-success'}>
-                {formatCurrency(Number(account.balance))}
+                {formatCurrency(Number(account.balance), curOf(account))}
               </h5>
               {isCard && account.credit_limit != null && (
                 <div className="d-flex justify-content-between">
-                  <small className="text-muted">Limit: {formatCurrency(Number(account.credit_limit))}</small>
+                  <small className="text-muted">Limit: {formatCurrency(Number(account.credit_limit), curOf(account))}</small>
                   <small className={available! < 0 ? 'text-danger' : 'text-success'}>
-                    Available: {formatCurrency(available!)}
+                    Available: {formatCurrency(available!, curOf(account))}
                   </small>
                 </div>
               )}
@@ -306,7 +327,7 @@ const Accounts = () => {
           <h5 className="mb-3">Accounts</h5>
           <Row className="mb-4 g-3">
             <Col md={6}>
-              {renderStat('Total Balance', formatCurrency(totalBalance), 'ri-money-dollar-circle-line', 'success', 'text-success')}
+              {renderStat('Total Balance', <CurrencyTotals totals={totalBalance} primaryFirst />, 'ri-money-dollar-circle-line', 'success', 'text-success')}
             </Col>
             <Col md={6}>
               {renderStat('Total Accounts', bankAccounts.length, 'ri-bank-line', 'info')}
@@ -317,18 +338,20 @@ const Accounts = () => {
           <h5 className="mb-3">Credit Cards</h5>
           <Row className="mb-4 g-3">
             <Col md={6} xl={3}>
-              {renderStat('Total Credit Limit', formatCurrency(totalCreditLimit), 'ri-bank-card-line', 'primary')}
+              {renderStat('Total Credit Limit', <CurrencyTotals totals={totalCreditLimit} primaryFirst />, 'ri-bank-card-line', 'primary')}
             </Col>
             <Col md={6} xl={3}>
-              {renderStat('Available Limit', formatCurrency(totalAvailableLimit), 'ri-wallet-3-line', 'success', totalAvailableLimit < 0 ? 'text-danger' : 'text-success')}
+              {renderStat('Available Limit', <CurrencyTotals totals={totalAvailableLimit} primaryFirst />, 'ri-wallet-3-line', 'success', anyNegative(totalAvailableLimit) ? 'text-danger' : 'text-success')}
             </Col>
             <Col md={6} xl={3}>
-              {renderStat('Outstanding', formatCurrency(totalCreditOutstanding), 'ri-error-warning-line', 'danger', 'text-danger')}
+              {renderStat('Outstanding', <CurrencyTotals totals={totalCreditOutstanding} primaryFirst />, 'ri-error-warning-line', 'danger', 'text-danger')}
             </Col>
             <Col md={6} xl={3}>
               {renderStat(
                 'Utilization',
-                <>{utilization.toFixed(0)}% <small className="text-muted fs-12">· {creditCards.length} card{creditCards.length === 1 ? '' : 's'}</small></>,
+                Object.keys(utilizationByCurrency).length > 1
+                  ? <>{Object.entries(utilizationByCurrency).map(([c, u]) => <span key={c} className="d-block fs-15">{c} {u.toFixed(0)}%</span>)}</>
+                  : <>{utilization.toFixed(0)}% <small className="text-muted fs-12">· {creditCards.length} card{creditCards.length === 1 ? '' : 's'}</small></>,
                 'ri-pie-chart-line',
                 'warning',
                 utilization > 70 ? 'text-danger' : utilization > 30 ? 'text-warning' : 'text-success',
@@ -401,6 +424,18 @@ const Accounts = () => {
             </FormGroup>
 
             <FormGroup>
+              <Label>Currency <span className="text-danger">*</span></Label>
+              <Input type="select" name="currency" value={validation.values.currency} onChange={validation.handleChange} disabled={!!editAccount}>
+                {CURRENCIES.map(c => <option key={c.code} value={c.code}>{c.code} — {c.name} ({c.symbol})</option>)}
+              </Input>
+              <small className="text-muted">
+                {editAccount
+                  ? 'An account\'s currency can\'t change once it exists — its past amounts are in this currency. Add a new account for another currency.'
+                  : 'All money in and out of this account is in this currency.'}
+              </small>
+            </FormGroup>
+
+            <FormGroup>
               <Label>Account Nickname <span className="text-danger">*</span></Label>
               <Input
                 name="name"
@@ -431,7 +466,7 @@ const Accounts = () => {
 
             {!isCreditCard && (
               <FormGroup>
-                <Label>Opening Balance (PKR) <span className="text-danger">*</span></Label>
+                <Label>Opening Balance ({validation.values.currency}) <span className="text-danger">*</span></Label>
                 <Input
                   type="number"
                   name="balance"
@@ -448,7 +483,7 @@ const Accounts = () => {
             {isCreditCard && (
               <>
                 <FormGroup>
-                  <Label>Credit Limit (PKR) <span className="text-danger">*</span></Label>
+                  <Label>Credit Limit ({validation.values.currency}) <span className="text-danger">*</span></Label>
                   <Input
                     type="number"
                     name="credit_limit"
@@ -461,7 +496,7 @@ const Accounts = () => {
                   {validation.touched.credit_limit && validation.errors.credit_limit && <FormFeedback>{validation.errors.credit_limit as string}</FormFeedback>}
                 </FormGroup>
                 <FormGroup>
-                  <Label>Available Limit (PKR) <span className="text-danger">*</span></Label>
+                  <Label>Available Limit ({validation.values.currency}) <span className="text-danger">*</span></Label>
                   <Input
                     type="number"
                     name="available_limit"
@@ -475,8 +510,8 @@ const Accounts = () => {
                   {derivedOutstanding !== null && (
                     <small className={`d-block mt-1 ${derivedOutstanding < 0 ? 'text-success' : 'text-muted'}`}>
                       {derivedOutstanding < 0
-                        ? `Credit balance (overpaid): ${formatCurrency(Math.abs(derivedOutstanding))}`
-                        : `Outstanding: ${formatCurrency(derivedOutstanding)}`}
+                        ? `Credit balance (overpaid): ${formatCurrency(Math.abs(derivedOutstanding), validation.values.currency)}`
+                        : `Outstanding: ${formatCurrency(derivedOutstanding, validation.values.currency)}`}
                     </small>
                   )}
                 </FormGroup>
