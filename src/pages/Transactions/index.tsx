@@ -10,6 +10,9 @@ import { balanceAfter, isCard, accountOptionLabel } from '../../lib/balances';
 import BreadCrumb from '../../Components/Common/BreadCrumb';
 import DeleteModal from '../../Components/Common/DeleteModal';
 import { useCategories } from '../../hooks/useCategories';
+import AmountInput from '../../Components/Common/AmountInput';
+import { evalAmount } from '../../lib/amountExpr';
+import BulkAddModal from './BulkAddModal';
 
 interface Account { id: string; name: string; type: string; balance: number; credit_limit?: number; currency?: string; }
 interface Transaction {
@@ -27,6 +30,15 @@ const readActiveTrip = () => { try { return localStorage.getItem(ACTIVE_TRIP_KEY
 const writeActiveTrip = (trip: string) => {
   try { trip ? localStorage.setItem(ACTIVE_TRIP_KEY, trip) : localStorage.removeItem(ACTIVE_TRIP_KEY); } catch { /* storage unavailable */ }
 };
+
+// Everything needed to save one transaction — from the form or a Bulk Add row
+export interface NewTx {
+  date: string; amount: number; type: string; account_id: string; to_account_id?: string;
+  category?: string; note?: string; toAmount?: number; trip?: string;
+  splitPeople?: string[]; isFamily?: boolean; onBehalfPerson?: string;
+  loanPersonName?: string; loanPersonId?: string;
+  recurring?: { frequency: string; next_date: string };
+}
 
 interface TripSummary { total: Totals; count: number; from: string; to: string; byCategory: { category: string; total: Totals }[]; }
 
@@ -64,6 +76,7 @@ const Transactions = () => {
   const [cashAccounts, setCashAccounts] = useState<Account[]>([]);
   const [loading, setLoading] = useState(true);
   const [modal, setModal] = useState(false);
+  const [bulkOpen, setBulkOpen] = useState(false);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
   const [filterType, setFilterType] = useState('');
@@ -302,6 +315,158 @@ const [recurringDateTouched, setRecurringDateTouched] = useState(false);
   validation.resetForm();
 };
 
+  // Saves one transaction with its balance updates and any loan, split,
+  // on-behalf or recurring record. Used by Add Transaction and Bulk Add.
+  const recordTransaction = async (values: NewTx) => {
+    const amount = Number(values.amount);
+    if (!(amount > 0)) throw new Error('Amount must be more than zero');
+    const trip = (values.trip || '').trim();
+    const loanPersonName = values.loanPersonName || '';
+    const loanPersonId = values.loanPersonId || '';
+
+    // Fetch fresh account data at submit time — avoids stale React state
+    const accountIds = [values.account_id, values.to_account_id].filter(Boolean) as string[];
+    const { data: freshAccs } = await supabase
+      .from('accounts').select('id, type, balance, currency').in('id', accountIds);
+    const sourceAccount = freshAccs?.find(a => a.id === values.account_id);
+    if (!sourceAccount) throw new Error('Account not found — please try again');
+    const destAccount = freshAccs?.find(a => a.id === values.to_account_id);
+    const currency = curOf(sourceAccount);
+
+    // PKR -> USD (or back): the destination is credited what actually arrived
+    const isMoving = ['transfer', 'atm_withdrawal'].includes(values.type);
+    const crossCurrency = isMoving && !!destAccount && curOf(destAccount) !== currency;
+    const received = crossCurrency ? Number(values.toAmount) : amount;
+    if (crossCurrency && !(received > 0)) {
+      throw new Error(`Enter the amount received in ${curOf(destAccount)}`);
+    }
+
+    // Insert transaction
+    const { data: tx, error: txError } = await supabase.from('transactions').insert({
+      user_id: user?.id,
+      date: new Date(values.date).toISOString(),
+      amount,
+      currency,
+      ...(crossCurrency && { to_amount: received }),
+      type: values.type,
+      account_id: values.account_id,
+      to_account_id: values.to_account_id || null,
+      category: values.category || null,
+      note: values.note || null,
+      ...(values.isFamily && { is_personal: false }),
+      ...(trip && { trip }),
+    }).select().single();
+    if (txError) throw txError;
+
+    // Update account balances
+    // Credit cards move the opposite way to bank/cash — see lib/balances
+    const apply = (acc: { id: string; type: string; balance: number }, flow: 'out' | 'in', amt = amount) =>
+      supabase.from('accounts').update({ balance: balanceAfter(acc.balance, acc.type, flow, amt) }).eq('id', acc.id);
+    // Card installment plans are already blocked in the card's outstanding
+    const cardEmi = values.type === 'emi_payment' && isCard(sourceAccount.type);
+    if (['expense', 'loan_given', 'emi_payment', 'goal_contribution'].includes(values.type) && !cardEmi) {
+      await apply(sourceAccount, 'out');
+    } else if (['income', 'reimbursement_received', 'loan_received'].includes(values.type)) {
+      await apply(sourceAccount, 'in');
+    } else if (['transfer', 'atm_withdrawal'].includes(values.type)) {
+      await apply(sourceAccount, 'out');
+      if (destAccount) await apply(destAccount, 'in', received);
+    }
+
+    // Create loan record for loan_given / loan_received
+    if (['loan_given', 'loan_received'].includes(values.type)) {
+      await supabase.from('loans').insert({
+        user_id: user?.id,
+        direction: values.type === 'loan_given' ? 'given' : 'taken',
+        person_name: loanPersonName.trim() || 'Unknown',
+        // Linked contacts roll the loan into their Splits balance
+        person_id: loanPersonId && loanPersonId !== '__other__' ? loanPersonId : null,
+        principal: amount,
+        currency,
+        date: new Date(values.date).toLocaleDateString('en-CA'),
+        due_date: null,
+        account_id: values.account_id,
+        outstanding: amount,
+        status: 'active',
+        notes: values.note || null,
+      });
+    }
+
+    // Handle split
+    const selectedPeople = values.splitPeople || [];
+    if (selectedPeople.length > 0 && values.type === 'expense') {
+      const totalPeople = selectedPeople.length + 1;
+      const perPersonShare = amount / totalPeople;
+
+      const { data: outing } = await supabase.from('outings').insert({
+        user_id: user?.id,
+        transaction_id: tx.id,
+        place_name: values.note || values.category || 'Outing',
+        date: new Date(values.date).toLocaleDateString('en-CA'),
+        total_amount: amount,
+        paid_by: 'me',
+        total_people: totalPeople,
+        your_share: perPersonShare,
+        notes: values.note || null,
+      }).select().single();
+
+      if (outing) {
+        const participants = selectedPeople.map(personId => ({
+          outing_id: outing.id,
+          user_id: user?.id,
+          person_id: personId,
+          share_amount: perPersonShare,
+        }));
+        await supabase.from('outing_participants').insert(participants);
+      }
+    }
+
+    // On-behalf-of: create outing with your_share=0 so full amount tracked for settlement
+    const onBehalfPerson = values.onBehalfPerson;
+    if (values.isFamily && onBehalfPerson && values.type === 'expense') {
+      const { data: outing } = await supabase.from('outings').insert({
+        user_id: user?.id,
+        transaction_id: tx.id,
+        place_name: values.note || values.category || 'Card usage',
+        date: new Date(values.date).toLocaleDateString('en-CA'),
+        total_amount: amount,
+        paid_by: 'me',
+        total_people: 2,
+        your_share: 0,
+        notes: values.note || null,
+      }).select().single();
+
+      if (outing) {
+        await supabase.from('outing_participants').insert({
+          outing_id: outing.id,
+          user_id: user?.id,
+          person_id: onBehalfPerson,
+          share_amount: amount,
+        });
+      }
+    }
+
+    // Recurring rule — shows up on the Recurring page for future months
+    if (values.recurring && ['expense', 'income'].includes(values.type)) {
+      const { error: rrErr } = await supabase.from('recurring_rules').insert({
+        user_id: user?.id,
+        name: values.note || values.category || 'Recurring Transaction',
+        amount,
+        currency,
+        type: values.type,
+        account_id: values.account_id,
+        category: values.category || null,
+        note: values.note || null,
+        frequency: values.recurring.frequency,
+        interval_days: values.recurring.frequency === 'daily' ? 1 : values.recurring.frequency === 'weekly' ? 7 : 30,
+        next_date: values.recurring.next_date,
+        is_active: true,
+      });
+      if (rrErr) throw new Error(`Transaction saved, but the recurring rule failed: ${rrErr.message}`);
+    }
+    return tx;
+  };
+
   const validation = useFormik({
     initialValues: {
       date: new Date().toLocaleDateString('en-CA'),
@@ -313,7 +478,9 @@ const [recurringDateTouched, setRecurringDateTouched] = useState(false);
       note: '',
     },
     validationSchema: Yup.object({
-      amount: Yup.number().positive('Must be positive').required('Please enter amount'),
+      // Accepts a sum like 1550+50+200+900 as well as a plain number
+      amount: Yup.string().required('Please enter amount')
+        .test('amount', 'Enter a number or a sum like 1550+50+200', v => evalAmount(v) > 0),
       type: Yup.string().required('Please select type'),
       account_id: Yup.string().required('Please select account'),
       to_account_id: Yup.string().when('type', {
@@ -330,146 +497,22 @@ const [recurringDateTouched, setRecurringDateTouched] = useState(false);
       setSaving(true);
       setError('');
       try {
-        const amount = Number(values.amount);
-
-        // Fetch fresh account data at submit time — avoids stale React state
-        const accountIds = [values.account_id, values.to_account_id].filter(Boolean) as string[];
-        const { data: freshAccs } = await supabase
-          .from('accounts').select('id, type, balance, currency').in('id', accountIds);
-        const sourceAccount = freshAccs?.find(a => a.id === values.account_id);
-        if (!sourceAccount) throw new Error('Account not found — please try again');
-        const destAccount = freshAccs?.find(a => a.id === values.to_account_id);
-        const currency = curOf(sourceAccount);
-
-        // PKR -> USD (or back): the destination is credited what actually arrived
-        const isMoving = ['transfer', 'atm_withdrawal'].includes(values.type);
-        const crossCurrency = isMoving && !!destAccount && curOf(destAccount) !== currency;
-        const received = crossCurrency ? Number(toAmount) : amount;
-        if (crossCurrency && !(received > 0)) {
-          throw new Error(`Enter the amount received in ${curOf(destAccount)}`);
-        }
-
-        // Insert transaction
-        const { data: tx, error: txError } = await supabase.from('transactions').insert({
-          user_id: user?.id,
-          date: new Date(values.date).toISOString(),
-          amount,
-          currency,
-          ...(crossCurrency && { to_amount: received }),
+        await recordTransaction({
+          date: values.date,
+          amount: evalAmount(values.amount),
           type: values.type,
           account_id: values.account_id,
-          to_account_id: values.to_account_id || null,
-          category: values.category || null,
-          note: values.note || null,
-          ...(isFamilyTx && { is_personal: false }),
-          ...(tripInput.trim() && { trip: tripInput.trim() }),
-        }).select().single();
-        if (txError) throw txError;
-
-        // Update account balances
-        // Credit cards move the opposite way to bank/cash — see lib/balances
-        const apply = (acc: { id: string; type: string; balance: number }, flow: 'out' | 'in', amt = amount) =>
-          supabase.from('accounts').update({ balance: balanceAfter(acc.balance, acc.type, flow, amt) }).eq('id', acc.id);
-        // Card installment plans are already blocked in the card's outstanding
-        const cardEmi = values.type === 'emi_payment' && isCard(sourceAccount.type);
-        if (['expense', 'loan_given', 'emi_payment', 'goal_contribution'].includes(values.type) && !cardEmi) {
-          await apply(sourceAccount, 'out');
-        } else if (['income', 'reimbursement_received', 'loan_received'].includes(values.type)) {
-          await apply(sourceAccount, 'in');
-        } else if (['transfer', 'atm_withdrawal'].includes(values.type)) {
-          await apply(sourceAccount, 'out');
-          if (destAccount) await apply(destAccount, 'in', received);
-        }
-
-        // Create loan record for loan_given / loan_received
-        if (['loan_given', 'loan_received'].includes(values.type)) {
-          await supabase.from('loans').insert({
-            user_id: user?.id,
-            direction: values.type === 'loan_given' ? 'given' : 'taken',
-            person_name: loanPersonName.trim() || 'Unknown',
-            // Linked contacts roll the loan into their Splits balance
-            person_id: loanPersonId && loanPersonId !== '__other__' ? loanPersonId : null,
-            principal: amount,
-            currency,
-            date: new Date(values.date).toLocaleDateString('en-CA'),
-            due_date: null,
-            account_id: values.account_id,
-            outstanding: amount,
-            status: 'active',
-            notes: values.note || null,
-          });
-        }
-
-        // Handle split
-        if (splitEnabled && selectedPeople.length > 0 && values.type === 'expense') {
-          const totalPeople = selectedPeople.length + 1;
-          const perPersonShare = amount / totalPeople;
-
-          const { data: outing } = await supabase.from('outings').insert({
-            user_id: user?.id,
-            transaction_id: tx.id,
-            place_name: values.note || values.category || 'Outing',
-            date: new Date(values.date).toLocaleDateString('en-CA'),
-            total_amount: amount,
-            paid_by: 'me',
-            total_people: totalPeople,
-            your_share: perPersonShare,
-            notes: values.note || null,
-          }).select().single();
-
-          if (outing) {
-            const participants = selectedPeople.map(personId => ({
-              outing_id: outing.id,
-              user_id: user?.id,
-              person_id: personId,
-              share_amount: perPersonShare,
-            }));
-            await supabase.from('outing_participants').insert(participants);
-          }
-        }
-
-        // On-behalf-of: create outing with your_share=0 so full amount tracked for settlement
-        if (isFamilyTx && onBehalfPerson && values.type === 'expense') {
-          const { data: outing } = await supabase.from('outings').insert({
-            user_id: user?.id,
-            transaction_id: tx.id,
-            place_name: values.note || values.category || 'Card usage',
-            date: new Date(values.date).toLocaleDateString('en-CA'),
-            total_amount: amount,
-            paid_by: 'me',
-            total_people: 2,
-            your_share: 0,
-            notes: values.note || null,
-          }).select().single();
-
-          if (outing) {
-            await supabase.from('outing_participants').insert({
-              outing_id: outing.id,
-              user_id: user?.id,
-              person_id: onBehalfPerson,
-              share_amount: amount,
-            });
-          }
-        }
-
-        // Recurring rule — shows up on the Recurring page for future months
-        if (recurringEnabled && ['expense', 'income'].includes(values.type)) {
-          const { error: rrErr } = await supabase.from('recurring_rules').insert({
-            user_id: user?.id,
-            name: values.note || values.category || 'Recurring Transaction',
-            amount,
-            currency,
-            type: values.type,
-            account_id: values.account_id,
-            category: values.category || null,
-            note: values.note || null,
-            frequency: recurringFrequency,
-            interval_days: recurringFrequency === 'daily' ? 1 : recurringFrequency === 'weekly' ? 7 : 30,
-            next_date: recurringStartDate,
-            is_active: true,
-          });
-          if (rrErr) throw new Error(`Transaction saved, but the recurring rule failed: ${rrErr.message}`);
-        }
+          to_account_id: values.to_account_id,
+          category: values.category,
+          note: values.note,
+          toAmount: evalAmount(toAmount),
+          trip: tripInput,
+          splitPeople: splitEnabled ? selectedPeople : [],
+          onBehalfPerson: isFamilyTx ? onBehalfPerson : undefined,
+          isFamily: isFamilyTx,
+          loanPersonName, loanPersonId,
+          recurring: recurringEnabled ? { frequency: recurringFrequency, next_date: recurringStartDate } : undefined,
+        });
 
         writeActiveTrip(tripInput.trim());
         toggleModal();
@@ -504,10 +547,11 @@ const [recurringDateTouched, setRecurringDateTouched] = useState(false);
   const selectedAccount = accounts.find(a => a.id === validation.values.account_id);
   const selectedToAccount = accounts.find(a => a.id === validation.values.to_account_id);
   const formCurrency = selectedAccount ? curOf(selectedAccount) : '';
+  const formAmount = evalAmount(validation.values.amount) || 0;
   const crossCurrency = needsToAccount && !!selectedAccount && !!selectedToAccount && curOf(selectedAccount) !== curOf(selectedToAccount);
-  const rateHint = crossCurrency && Number(validation.values.amount) > 0 && Number(toAmount) > 0
+  const rateHint = crossCurrency && formAmount > 0 && evalAmount(toAmount) > 0
     ? (() => {
-        const a = Number(validation.values.amount), b = Number(toAmount);
+        const a = formAmount, b = evalAmount(toAmount);
         // Show the rate as 1 of the stronger currency = n of the other
         return a >= b
           ? `1 ${curOf(selectedToAccount)} = ${(a / b).toLocaleString('en-PK', { maximumFractionDigits: 4 })} ${curOf(selectedAccount)}`
@@ -617,6 +661,9 @@ const [recurringDateTouched, setRecurringDateTouched] = useState(false);
                     {trips.map(t => <option key={t} value={t}>{t}</option>)}
                   </Input>
                 )}
+                <Button color="soft-success" onClick={() => setBulkOpen(true)} title="Add several transactions at once">
+                  <i className="ri-stack-line me-1"></i> Bulk Add
+                </Button>
                 <Button color="success" onClick={toggleModal}>
                   <i className="ri-add-line me-1"></i> Add Transaction
                 </Button>
@@ -722,6 +769,23 @@ const [recurringDateTouched, setRecurringDateTouched] = useState(false);
         onCloseClick={() => { setDeleteModal(false); setTxToDelete(null); }}
       />
 
+      <BulkAddModal
+        isOpen={bulkOpen}
+        onClose={() => setBulkOpen(false)}
+        accounts={accounts}
+        categories={categories}
+        people={peopleList}
+        trips={trips}
+        activeTrip={readActiveTrip()}
+        recordTransaction={recordTransaction}
+        onSaved={trip => {
+          writeActiveTrip(trip);
+          fetchTransactions();
+          fetchAccounts();
+          if (trip) { fetchTrips(); fetchTripSummary(filterTrip); }
+        }}
+      />
+
       {/* Tag-to-trip Modal */}
       <Modal isOpen={!!tagTx} toggle={() => setTagTx(null)} size="sm" centered>
         <ModalHeader toggle={() => setTagTx(null)}>Trip</ModalHeader>
@@ -767,10 +831,10 @@ const [recurringDateTouched, setRecurringDateTouched] = useState(false);
               <Col md={6}>
                 <FormGroup>
                   <Label>Amount{formCurrency && ` (${formCurrency})`} <span className="text-danger">*</span></Label>
-                  <Input
-                    type="number" name="amount" placeholder="0.00"
+                  <AmountInput
+                    name="amount" currency={formCurrency}
                     value={validation.values.amount}
-                    onChange={validation.handleChange} onBlur={validation.handleBlur}
+                    onChange={v => validation.setFieldValue('amount', v)} onBlur={validation.handleBlur}
                     invalid={validation.touched.amount && !!validation.errors.amount}
                   />
                   {validation.touched.amount && validation.errors.amount && <FormFeedback>{validation.errors.amount}</FormFeedback>}
@@ -858,14 +922,14 @@ const [recurringDateTouched, setRecurringDateTouched] = useState(false);
             {crossCurrency && (
               <FormGroup className="border rounded p-3 bg-light">
                 <Label>Amount received ({curOf(selectedToAccount)}) <span className="text-danger">*</span></Label>
-                <Input
-                  type="number" placeholder="0.00"
+                <AmountInput
+                  currency={curOf(selectedToAccount)} placeholder="0.00"
                   value={toAmount}
-                  onChange={e => setToAmount(e.target.value)}
+                  onChange={setToAmount}
                 />
                 <small className="text-muted d-block mt-1">
-                  {Number(validation.values.amount) > 0 && Number(toAmount) > 0
-                    ? <>You send <b>{formatCurrency(Number(validation.values.amount), curOf(selectedAccount))}</b> → you get <b>{formatCurrency(Number(toAmount), curOf(selectedToAccount))}</b> · {rateHint}</>
+                  {formAmount > 0 && evalAmount(toAmount) > 0
+                    ? <>You send <b>{formatCurrency(formAmount, curOf(selectedAccount))}</b> → you get <b>{formatCurrency(evalAmount(toAmount), curOf(selectedToAccount))}</b> · {rateHint}</>
                     : `${selectedAccount?.name} is in ${curOf(selectedAccount)} and ${selectedToAccount?.name} is in ${curOf(selectedToAccount)}. Enter what actually arrived — this records the rate you got.`}
                 </small>
               </FormGroup>
@@ -1000,7 +1064,7 @@ const [recurringDateTouched, setRecurringDateTouched] = useState(false);
                           ))}
                         </div>
 
-                        {selectedPeople.length > 0 && validation.values.amount && (
+                        {selectedPeople.length > 0 && formAmount > 0 && (
                           <div className="bg-white rounded p-2 border">
                             <div className="d-flex justify-content-between">
                               <small className="text-muted">Total people (incl. you)</small>
@@ -1009,13 +1073,13 @@ const [recurringDateTouched, setRecurringDateTouched] = useState(false);
                             <div className="d-flex justify-content-between">
                               <small className="text-muted">Per person share</small>
                               <small className="fw-semibold text-primary">
-                                {formatCurrency(Number(validation.values.amount) / (selectedPeople.length + 1), formCurrency)}
+                                {formatCurrency(formAmount / (selectedPeople.length + 1), formCurrency)}
                               </small>
                             </div>
                             <div className="d-flex justify-content-between">
                               <small className="text-muted">To recover from others</small>
                               <small className="fw-semibold text-warning">
-                                {formatCurrency(Number(validation.values.amount) - (Number(validation.values.amount) / (selectedPeople.length + 1)), formCurrency)}
+                                {formatCurrency(formAmount - (formAmount / (selectedPeople.length + 1)), formCurrency)}
                               </small>
                             </div>
                           </div>

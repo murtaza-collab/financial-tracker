@@ -1,7 +1,7 @@
 # Financial Tracker — Project Context
 
 > Living document. Update this file whenever significant work is done, new features are added, or decisions are made.  
-> Last updated: 2026-12-04 (session 7)
+> Last updated: 2026-12-18 (session 8)
 
 ---
 
@@ -309,6 +309,12 @@ File: `src/Layouts/LayoutMenuData.tsx`
 ---
 
 ## Work Log
+
+### 2026-12-18 — Session 8 (no SQL needed)
+- **Amount sums** — amount boxes take `1550+50+200+900` (also `-`, `*`/`x`, `/`, brackets; commas ignored) and show "= Rs. 2,700" under the box; Enter replaces the sum with the total. Parser in `src/lib/amountExpr.ts` (`evalAmount`, no `eval`), input in `src/Components/Common/AmountInput.tsx`. Used for Add Transaction amount, "Amount received" and every Bulk Add row.
+- **Bulk Add** (`src/pages/Transactions/BulkAddModal.tsx`) — sheet of rows: date, account, type (expense / income / reimbursement only), amount, category, note, split (pick people per row). "Date / Account for all rows" fill every row not changed by hand (hand-changed rows get a blue border and keep their value). Shared trip field. Rows are validated before anything saves; then saved one by one; on a failure the saved rows leave the sheet and the failed row is highlighted, so retrying can't double-save.
+- Save logic for one transaction moved into `recordTransaction(NewTx)` in `Transactions/index.tsx`, shared by Add Transaction and Bulk Add.
+- `tsc` and unit tests pass; not yet tested live.
 
 ### 2026-12-04 — Session 7 (requires manual SQL: `scripts/add-multi-currency.sql` — run BEFORE using this version)
 - **Multi-currency** — accounts/wallets/cards each have a currency; totals are shown **one line per currency, never converted** (Net worth: Rs. 300,000 · $ 500). No exchange-rate table.
