@@ -315,6 +315,7 @@ File: `src/Layouts/LayoutMenuData.tsx`
 - **Bulk Add** (`src/pages/Transactions/BulkAddModal.tsx`) — sheet of rows: date, account, type (expense / income / reimbursement only), amount, category, note, split (pick people per row). "Date / Account for all rows" fill every row not changed by hand (hand-changed rows get a blue border and keep their value). Shared trip field. Rows are validated before anything saves; then saved one by one; on a failure the saved rows leave the sheet and the failed row is highlighted, so retrying can't double-save.
 - Save logic for one transaction moved into `recordTransaction(NewTx)` in `Transactions/index.tsx`, shared by Add Transaction and Bulk Add.
 - `tsc` and unit tests pass; not yet tested live.
+- **Pruned template Redux slices** — removed 21 slice folders (42 files: CRM, crypto, ecommerce, chat, mailbox, dashboards, etc.) that no page read. `src/slices/index.ts` / `thunks.ts` keep only `Layout` and the auth slices (`Login`, `Account`, `ForgetPassword`, `Profile`). Main JS bundle 1,540 KB → 1,492 KB; build warnings unchanged.
 
 ### 2026-12-04 — Session 7 (requires manual SQL: `scripts/add-multi-currency.sql` — run BEFORE using this version)
 - **Multi-currency** — accounts/wallets/cards each have a currency; totals are shown **one line per currency, never converted** (Net worth: Rs. 300,000 · $ 500). No exchange-rate table.
@@ -399,7 +400,7 @@ File: `src/Layouts/LayoutMenuData.tsx`
 
 - [x] **Remove Velzon template page directories + `/auth-*` routes** — done in `bb9276d7e`
 - [x] **Remove unimported template files** — 565 files (~22 MB): template images, unused `Components/Common`, demo data, locales/`i18n.ts`. Build output unchanged.
-- [ ] **Prune template Redux slices** — `src/slices/index.ts` still combines CRM/crypto/ecommerce/etc. reducers that no page reads; they're bundled into the JS.
+- [x] **Prune template Redux slices** — 21 unused slices removed (session 8); store keeps only `Layout` + auth slices.
 - [ ] Push to production / finalize launch
 
 ---
