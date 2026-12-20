@@ -16,6 +16,10 @@ export const txEffects = (tx: TxMoney, accountType: (id: string) => string | und
   const amount = Number(tx.amount);
   // Card installment plans are already blocked in the card's outstanding, so paying one never moves it
   const cardEmi = tx.type === 'emi_payment' && isCard(accountType(tx.account_id));
+  // A goal contribution moves money into the goal's savings account (Goals page)
+  if (tx.type === 'goal_contribution' && tx.to_account_id) {
+    return [{ account_id: tx.account_id, flow: 'out', amount }, { account_id: tx.to_account_id, flow: 'in', amount }];
+  }
   if (OUT_TYPES.includes(tx.type)) return cardEmi ? [] : [{ account_id: tx.account_id, flow: 'out', amount }];
   if (IN_TYPES.includes(tx.type)) return [{ account_id: tx.account_id, flow: 'in', amount }];
   if (MOVE_TYPES.includes(tx.type)) {
@@ -35,12 +39,17 @@ export const rebalance = (
   accounts: { id: string; type: string; balance: number }[],
   before: TxMoney | null,
   after: TxMoney | null,
+  // Deleting may skip an account that no longer exists; editing must not
+  skipMissing = false,
 ): { id: string; balance: number }[] => {
   const bal: Record<string, number> = {};
   const typeOf = (id: string) => accounts.find(a => a.id === id)?.type;
   accounts.forEach(a => { bal[a.id] = Number(a.balance); });
   const move = (e: Effect, undo: boolean) => {
-    if (!(e.account_id in bal)) throw new Error('Account not found — please try again');
+    if (!(e.account_id in bal)) {
+      if (skipMissing) return;
+      throw new Error('Account not found — please try again');
+    }
     const flow: Flow = undo ? (e.flow === 'out' ? 'in' : 'out') : e.flow;
     bal[e.account_id] = balanceAfter(bal[e.account_id], typeOf(e.account_id), flow, e.amount);
   };

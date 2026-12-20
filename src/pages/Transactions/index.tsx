@@ -7,6 +7,7 @@ import { useAuth } from '../../context/AuthContext';
 import { formatCurrency, curOf, sumByCurrency, Totals } from '../../lib/currency';
 import CurrencyTotals from '../../Components/Common/CurrencyTotals';
 import { balanceAfter, isCard, accountOptionLabel } from '../../lib/balances';
+import { rebalance } from '../../lib/txEffects';
 import BreadCrumb from '../../Components/Common/BreadCrumb';
 import DeleteModal from '../../Components/Common/DeleteModal';
 import { useCategories } from '../../hooks/useCategories';
@@ -21,6 +22,7 @@ interface Transaction {
   account_id: string; to_account_id?: string; category: string;
   note: string; accounts?: { name: string }; is_personal?: boolean;
   trip?: string | null;
+  goal_id?: string | null;
   currency?: string;
   to_amount?: number | null; // transfers between currencies: amount that arrived, in the destination's currency
 }
@@ -239,26 +241,27 @@ const [recurringDateTouched, setRecurringDateTouched] = useState(false);
       const tx = txToDelete;
       const amount = Number(tx.amount);
 
-      // Fetch fresh balances so reversals are accurate
+      // Fetch fresh balances so reversals are accurate, then undo every account the transaction moved
       const accountIds = [tx.account_id, tx.to_account_id].filter(Boolean) as string[];
       const { data: freshAccounts } = await supabase
         .from('accounts').select('id, balance, type').in('id', accountIds);
-      const bal = (id: string) => freshAccounts?.find(a => a.id === id)?.balance ?? 0;
-      const accType = (id: string) => freshAccounts?.find(a => a.id === id)?.type ?? '';
+      for (const c of rebalance(freshAccounts || [], tx, null, true)) {
+        await supabase.from('accounts').update({ balance: c.balance }).eq('id', c.id);
+      }
 
-      // Reverse account balance(s) — undo the flow, i.e. apply it the other way
-      const undo = (id: string, flow: 'out' | 'in', amt = amount) =>
-        supabase.from('accounts').update({ balance: balanceAfter(bal(id), accType(id), flow, amt) }).eq('id', id);
-      // Card installment plans are already blocked in the card's outstanding, so paying one never moved it
-      const cardEmi = tx.type === 'emi_payment' && isCard(accType(tx.account_id));
-      if (['expense', 'loan_given', 'emi_payment', 'goal_contribution'].includes(tx.type) && !cardEmi) {
-        await undo(tx.account_id, 'in');
-      } else if (['income', 'reimbursement_received', 'loan_received'].includes(tx.type)) {
-        await undo(tx.account_id, 'out');
-      } else if (['transfer', 'atm_withdrawal'].includes(tx.type)) {
-        await undo(tx.account_id, 'in');
-        // Between currencies, the destination received to_amount in its own currency
-        if (tx.to_account_id) await undo(tx.to_account_id, 'out', tx.to_amount != null ? Number(tx.to_amount) : amount);
+      // Goal contribution: take it back off the goal's progress
+      if (tx.type === 'goal_contribution') {
+        if (tx.goal_id) {
+          const { data: goal } = await supabase.from('goals').select('current_amount, target_amount').eq('id', tx.goal_id).maybeSingle();
+          if (goal) {
+            const current = Math.max(0, Number(goal.current_amount) - amount);
+            await supabase.from('goals').update({
+              current_amount: current,
+              status: current >= Number(goal.target_amount) ? 'achieved' : 'active',
+            }).eq('id', tx.goal_id);
+          }
+        }
+        await supabase.from('goal_contributions').delete().eq('transaction_id', tx.id);
       }
 
       // Reverse linked loan repayment (if this tx was logged as a repayment)

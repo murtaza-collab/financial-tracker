@@ -32,6 +32,14 @@ describe('rebalance', () => {
     const before = { type: 'expense', amount: 500, account_id: 'bank' };
     expect(rebalance([bank], before, { ...before })).toEqual([]);
   });
+  it('undoes a goal contribution on both accounts', () => {
+    const savings = { id: 'savings', type: 'bank_savings', balance: 50000 };
+    expect(rebalance([bank, savings], { type: 'goal_contribution', amount: 5000, account_id: 'bank', to_account_id: 'savings' }, null))
+      .toEqual([{ id: 'bank', balance: 15000 }, { id: 'savings', balance: 45000 }]);
+  });
+  it('undoes an old goal contribution with no savings account', () => {
+    expect(rebalance([bank], { type: 'goal_contribution', amount: 5000, account_id: 'bank' }, null)).toEqual([{ id: 'bank', balance: 15000 }]);
+  });
   it('undoes a transaction (delete)', () => {
     expect(rebalance([cash], { type: 'expense', amount: 500, account_id: 'cash' }, null)).toEqual([{ id: 'cash', balance: 2500 }]);
   });
