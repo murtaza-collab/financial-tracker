@@ -13,6 +13,7 @@ import { useCategories } from '../../hooks/useCategories';
 import AmountInput from '../../Components/Common/AmountInput';
 import { evalAmount } from '../../lib/amountExpr';
 import BulkAddModal from './BulkAddModal';
+import EditTransactionModal from './EditTransactionModal';
 
 interface Account { id: string; name: string; type: string; balance: number; credit_limit?: number; currency?: string; }
 interface Transaction {
@@ -77,6 +78,7 @@ const Transactions = () => {
   const [loading, setLoading] = useState(true);
   const [modal, setModal] = useState(false);
   const [bulkOpen, setBulkOpen] = useState(false);
+  const [editTx, setEditTx] = useState<Transaction | null>(null);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
   const [filterType, setFilterType] = useState('');
@@ -721,6 +723,13 @@ const [recurringDateTouched, setRecurringDateTouched] = useState(false);
                             </td>
                             <td className="text-end">
                               <button
+                                className="btn btn-sm btn-ghost-secondary p-1 me-1"
+                                title="Edit"
+                                onClick={() => setEditTx(tx)}
+                              >
+                                <i className="ri-pencil-line fs-15"></i>
+                              </button>
+                              <button
                                 className="btn btn-sm btn-ghost-primary p-1 me-1"
                                 title={tx.trip ? 'Change trip' : 'Tag to a trip'}
                                 onClick={() => openTagModal(tx)}
@@ -783,6 +792,20 @@ const [recurringDateTouched, setRecurringDateTouched] = useState(false);
           fetchTransactions();
           fetchAccounts();
           if (trip) { fetchTrips(); fetchTripSummary(filterTrip); }
+        }}
+      />
+
+      <EditTransactionModal
+        tx={editTx}
+        onClose={() => setEditTx(null)}
+        accounts={accounts}
+        categories={categories}
+        trips={trips}
+        onSaved={() => {
+          fetchTransactions();
+          fetchAccounts();
+          fetchTrips();
+          fetchTripSummary(filterTrip);
         }}
       />
 
