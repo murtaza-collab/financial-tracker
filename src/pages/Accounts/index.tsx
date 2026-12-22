@@ -8,6 +8,8 @@ import { formatCurrency, CURRENCIES, curOf, sumByCurrency, currenciesIn, Totals 
 import { useDefaultCurrency } from '../../hooks/useDefaultCurrency';
 import CurrencyTotals from '../../Components/Common/CurrencyTotals';
 import BreadCrumb from '../../Components/Common/BreadCrumb';
+import ReconcileModal from './ReconcileModal';
+import { useCategories } from '../../hooks/useCategories';
 
 interface Account {
   id: string;
@@ -87,6 +89,8 @@ const Accounts = () => {
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
   const defaultCurrency = useDefaultCurrency(user?.id);
+  const categories = useCategories(user?.id);
+  const [reconcileAccount, setReconcileAccount] = useState<Account | null>(null);
 
   document.title = 'Accounts | Finance Portal';
 
@@ -304,6 +308,9 @@ const Accounts = () => {
             )}
 
             <div className="d-flex gap-2">
+              <Button color="soft-success" size="sm" className="flex-grow-1" onClick={() => setReconcileAccount(account)} title="Match the portal to your bank app">
+                <i className="ri-scales-3-line me-1"></i> Reconcile
+              </Button>
               <Button color="soft-primary" size="sm" className="flex-grow-1" onClick={() => openEdit(account)}>
                 <i className="ri-edit-line me-1"></i> Edit
               </Button>
@@ -403,6 +410,14 @@ const Accounts = () => {
           )}
         </Container>
       </div>
+
+      <ReconcileModal
+        account={reconcileAccount}
+        onClose={() => setReconcileAccount(null)}
+        categories={categories}
+        userId={user?.id}
+        onSaved={fetchAccounts}
+      />
 
       {/* Add / Edit Modal */}
       <Modal isOpen={modal} toggle={toggleModal} size="md" centered>

@@ -6,7 +6,7 @@ const DEFAULT_CATEGORIES = [
   'Mobile & Internet', 'Medical', 'Transport', 'Shopping',
   'Education', 'Rent', 'Salary', 'Freelance Income',
   'Business Income', 'Reimbursement', 'Family',
-  'Entertainment', 'Travel', 'Office Expense', 'Other',
+  'Entertainment', 'Travel', 'Office Expense', 'Other', 'Unaccounted',
 ];
 
 export const useCategories = (userId?: string): string[] => {
