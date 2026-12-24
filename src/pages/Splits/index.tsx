@@ -6,6 +6,7 @@ import { formatCurrency, curOf, currencyInfo, currenciesIn, CURRENCIES, Totals, 
 import { useDefaultCurrency } from '../../hooks/useDefaultCurrency';
 import CurrencyTotals from '../../Components/Common/CurrencyTotals';
 import { balanceAfter, accountOptionLabel } from '../../lib/balances';
+import { sinceLastSettled } from '../../lib/splitLedger';
 import BreadCrumb from '../../Components/Common/BreadCrumb';
 
 interface Person { id: string; name: string; phone: string; email: string | null; notes: string; opening_balance: number; linked_user_id: string | null; link_status: string | null; }
@@ -14,12 +15,14 @@ interface Outing {
   total_people: number; your_share: number; paid_by: string; notes: string;
   transaction_id: string; paid_by_person_id: string | null;
   currency?: string;
+  created_at?: string;
   outing_participants: { person_id: string; share_amount: number; split_people: { name: string } }[];
 }
 interface Settlement {
   id: string; person_id: string; amount: number; date: string; notes: string;
   direction?: string;
   currency?: string;
+  created_at?: string;
   accounts?: { name: string };
 }
 // Loans linked to a Splits contact — they roll into that person's net balance
@@ -333,7 +336,7 @@ const Splits = () => {
       - userOwesToPerson - loansTakenOut - receivedSettlements + paidSettlements, currency);
 
     return {
-      personOutings, paidByPersonOutings, openingBalance, outingOwed, userOwesToPerson,
+      personOutings, paidByPersonOutings, personSettlements, openingBalance, outingOwed, userOwesToPerson,
       receivedSettlements, paidSettlements, openLoans, loansGivenOut, loansTakenOut, balance,
     };
   };
@@ -601,7 +604,30 @@ const Splits = () => {
 
   const summaryFor = (person: Person, currency: string) => {
     const fmt = (v: number) => formatCurrency(v, currency);
-    const { personOutings, paidByPersonOutings, openingBalance, receivedSettlements, paidSettlements, openLoans, balance } = getPersonTab(person.id, currency);
+    const tab = getPersonTab(person.id, currency);
+    const { openLoans, balance } = tab;
+
+    // A settlement pays the net of both sides, so once one brings the splits to
+    // zero, list only what came after it. Otherwise the offset amount would show
+    // as unpaid on both sides.
+    const ledger = [
+      ...tab.personOutings.map(o => ({
+        delta: shareOf(o, person.id) - (o.paid_by_person_id === person.id ? Number(o.total_amount) || 0 : 0),
+        date: o.date, created_at: o.created_at, isSettlement: false, id: o.id,
+      })),
+      ...tab.personSettlements.map(s => ({
+        delta: s.direction === 'paid' ? Number(s.amount) : -Number(s.amount),
+        date: s.date, created_at: s.created_at, isSettlement: true, id: s.id,
+      })),
+    ];
+    const current = sinceLastSettled(ledger, tab.openingBalance, v => roundIn(v, currency) === 0);
+    const currentIds = new Set(current.map(e => e.id));
+    const openingBalance = current.length === ledger.length ? tab.openingBalance : 0;
+    const personOutings = tab.personOutings.filter(o => currentIds.has(o.id));
+    const paidByPersonOutings = tab.paidByPersonOutings.filter(o => currentIds.has(o.id));
+    const openSettlements = tab.personSettlements.filter(s => currentIds.has(s.id));
+    const receivedSettlements = openSettlements.filter(s => s.direction !== 'paid').reduce((sum, s) => sum + Number(s.amount), 0);
+    const paidSettlements = openSettlements.filter(s => s.direction === 'paid').reduce((sum, s) => sum + Number(s.amount), 0);
 
     // "they owe you" debits, oldest first
     const owedItems: { place: string; text: string; amount: number }[] = [];
