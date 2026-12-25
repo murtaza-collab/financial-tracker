@@ -6,7 +6,7 @@ import { formatCurrency, curOf, currencyInfo, currenciesIn, CURRENCIES, Totals, 
 import { useDefaultCurrency } from '../../hooks/useDefaultCurrency';
 import CurrencyTotals from '../../Components/Common/CurrencyTotals';
 import { balanceAfter, accountOptionLabel } from '../../lib/balances';
-import { sinceLastSettled } from '../../lib/splitLedger';
+import { openSplits, LedgerItem } from '../../lib/splitLedger';
 import BreadCrumb from '../../Components/Common/BreadCrumb';
 
 interface Person { id: string; name: string; phone: string; email: string | null; notes: string; opening_balance: number; linked_user_id: string | null; link_status: string | null; }
@@ -560,24 +560,6 @@ const Splits = () => {
     }
   };
 
-  // Clear the oldest debits first (FIFO) using the settled pool; return only
-  // what's still unpaid, with the first partially-paid item at its remainder.
-  const fifoUnpaid = (items: { place: string; text: string; amount: number }[], pool: number) => {
-    let remaining = pool;
-    const unpaid: { place: string; text: string; show: number; partial: boolean }[] = [];
-    items.forEach(it => {
-      if (remaining >= it.amount) {
-        remaining -= it.amount; // fully cleared — drop from list
-      } else if (remaining > 0) {
-        unpaid.push({ place: it.place, text: it.text, show: it.amount - remaining, partial: true });
-        remaining = 0;
-      } else {
-        unpaid.push({ place: it.place, text: it.text, show: it.amount, partial: false });
-      }
-    });
-    return { unpaid, cleared: pool - remaining };
-  };
-
   // WhatsApp summary: one section per currency, each with its own net
   const generateSummary = (person: Person) => {
     const currencies = personCurrencies(person.id);
@@ -604,76 +586,62 @@ const Splits = () => {
 
   const summaryFor = (person: Person, currency: string) => {
     const fmt = (v: number) => formatCurrency(v, currency);
-    const tab = getPersonTab(person.id, currency);
-    const { openLoans, balance } = tab;
+    const { personOutings, paidByPersonOutings, personSettlements, openingBalance, openLoans, balance } = getPersonTab(person.id, currency);
 
-    // A settlement pays the net of both sides, so once one brings the splits to
-    // zero, list only what came after it. Otherwise the offset amount would show
-    // as unpaid on both sides.
-    const ledger = [
-      ...tab.personOutings.map(o => ({
-        delta: shareOf(o, person.id) - (o.paid_by_person_id === person.id ? Number(o.total_amount) || 0 : 0),
-        date: o.date, created_at: o.created_at, isSettlement: false, id: o.id,
-      })),
-      ...tab.personSettlements.map(s => ({
-        delta: s.direction === 'paid' ? Number(s.amount) : -Number(s.amount),
-        date: s.date, created_at: s.created_at, isSettlement: true, id: s.id,
-      })),
-    ];
-    const current = sinceLastSettled(ledger, tab.openingBalance, v => roundIn(v, currency) === 0);
-    const currentIds = new Set(current.map(e => e.id));
-    const openingBalance = current.length === ledger.length ? tab.openingBalance : 0;
-    const personOutings = tab.personOutings.filter(o => currentIds.has(o.id));
-    const paidByPersonOutings = tab.paidByPersonOutings.filter(o => currentIds.has(o.id));
-    const openSettlements = tab.personSettlements.filter(s => currentIds.has(s.id));
-    const receivedSettlements = openSettlements.filter(s => s.direction !== 'paid').reduce((sum, s) => sum + Number(s.amount), 0);
-    const paidSettlements = openSettlements.filter(s => s.direction === 'paid').reduce((sum, s) => sum + Number(s.amount), 0);
-
-    // "they owe you" debits, oldest first
-    const owedItems: { place: string; text: string; amount: number }[] = [];
-    if (openingBalance > 0) owedItems.push({ place: 'Previous balance', text: `Previous balance - ${fmt(openingBalance)}`, amount: openingBalance });
-    [...personOutings].sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime()).forEach(o => {
+    const items: LedgerItem[] = [];
+    if (openingBalance !== 0) {
+      // Before everything else
+      items.push({
+        side: openingBalance > 0 ? 'owed' : 'youOwe', label: 'Previous balance',
+        text: `Previous balance - ${fmt(Math.abs(openingBalance))}`, amount: Math.abs(openingBalance),
+        date: '1970-01-01', created_at: '1970-01-01T00:00:00Z',
+      });
+    }
+    personOutings.forEach(o => {
       const share = shareOf(o, person.id);
       const isOnBehalf = o.your_share === 0 && !o.paid_by_person_id;
-      const text = isOnBehalf
-        ? `${o.place_name} - ${fmt(share)}`
-        : `${o.place_name} - ${fmt(o.total_amount)}/${o.total_people} = ${fmt(share)}`;
-      owedItems.push({ place: o.place_name, text, amount: share });
-    });
-
-    // "you owe them" debits, oldest first
-    const youOweItems: { place: string; text: string; amount: number }[] = [];
-    [...paidByPersonOutings].sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime()).forEach(o => {
-      youOweItems.push({ place: o.place_name, text: `${o.place_name} - you paid ${fmt(o.total_amount)}`, amount: Number(o.total_amount) || 0 });
-    });
-
-    const owed = fifoUnpaid(owedItems, receivedSettlements);
-    const youOwe = fifoUnpaid(youOweItems, paidSettlements);
-
-    let text = '';
-
-    if (owed.unpaid.length > 0) {
-      text += `*${person.name} owes you:*\n`;
-      owed.unpaid.forEach(it => {
-        text += it.partial ? `${it.place} - ${fmt(it.show)} (partial)\n` : `${it.text}\n`;
+      items.push({
+        side: 'owed', label: o.place_name, amount: share, date: o.date, created_at: o.created_at,
+        text: isOnBehalf
+          ? `${o.place_name} - ${fmt(share)}`
+          : `${o.place_name} - ${fmt(o.total_amount)}/${o.total_people} = ${fmt(share)}`,
       });
-      const sub = owed.unpaid.reduce((s, it) => s + it.show, 0);
-      text += `Subtotal: ${fmt(sub)}\n`;
-      if (owed.cleared > 0) text += `(${fmt(owed.cleared)} already paid — older items cleared)\n`;
-    }
+    });
+    paidByPersonOutings.forEach(o => items.push({
+      side: 'youOwe', label: o.place_name, amount: Number(o.total_amount) || 0, date: o.date, created_at: o.created_at,
+      text: `${o.place_name} - you paid ${fmt(o.total_amount)}`,
+    }));
 
-    if (youOwe.unpaid.length > 0) {
-      text += `\n*You owe ${person.name}:*\n`;
-      youOwe.unpaid.forEach(it => {
-        text += it.partial ? `${it.place} - ${fmt(it.show)} (partial)\n` : `${it.text}\n`;
+    const { owed, youOwe, paid, offset } = openSplits(
+      items,
+      personSettlements.map(s => ({
+        side: s.direction === 'paid' ? 'youOwe' as const : 'owed' as const,
+        amount: Number(s.amount), date: s.date, created_at: s.created_at,
+      })),
+      v => roundIn(v, currency) === 0,
+    );
+
+    const section = (title: string, rows: typeof owed, paidSoFar: number, offsetNote: string) => {
+      if (rows.length === 0) return '';
+      let part = `*${title}:*\n`;
+      rows.forEach(it => {
+        const partial = roundIn(it.amount - it.left, currency) !== 0;
+        part += partial ? `${it.label} - ${fmt(it.left)} (partial)\n` : `${it.text}\n`;
       });
-      const sub = youOwe.unpaid.reduce((s, it) => s + it.show, 0);
-      text += `Subtotal: ${fmt(sub)}\n`;
-      if (youOwe.cleared > 0) text += `(${fmt(youOwe.cleared)} already paid — older items cleared)\n`;
-    }
+      part += `Subtotal: ${fmt(rows.reduce((s, it) => s + it.left, 0))}\n`;
+      const cleared = [
+        paidSoFar > 0 ? `${fmt(paidSoFar)} already paid` : '',
+        roundIn(offset, currency) > 0 ? `${fmt(offset)} ${offsetNote} adjusted` : '',
+      ].filter(Boolean).join(' + ');
+      return cleared ? `${part}(${cleared} — older items cleared)\n` : part;
+    };
 
-    // Loans are listed separately, not through fifoUnpaid — their `outstanding`
-    // is already net of repayments, so the settlement pool must not touch them.
+    let text = section(`${person.name} owes you`, owed, paid.owed, `you owed ${person.name}`);
+    const youOweText = section(`You owe ${person.name}`, youOwe, paid.youOwe, `${person.name} owed you`);
+    if (youOweText) text += `\n${youOweText}`;
+
+    // Loans are listed separately, not through openSplits — their `outstanding`
+    // is already net of repayments, so settlements must not touch them.
     const fmtLoanDate = (d: string) =>
       new Date(d).toLocaleDateString('en-PK', { day: '2-digit', month: 'short', year: 'numeric' });
 

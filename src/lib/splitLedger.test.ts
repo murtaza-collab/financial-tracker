@@ -1,36 +1,53 @@
-import { sinceLastSettled } from './splitLedger';
+import { openSplits, LedgerItem, LedgerSettlement } from './splitLedger';
 
 const isZero = (v: number) => Math.round(v) === 0;
-const e = (id: string, delta: number, date: string, isSettlement = false, created_at?: string) =>
-  ({ id, delta, date, isSettlement, created_at });
-const ids = (rows: { id: string }[]) => rows.map(r => r.id);
+const item = (side: 'owed' | 'youOwe', label: string, amount: number, date: string, created_at?: string): LedgerItem =>
+  ({ side, label, text: label, amount, date, created_at });
+const pay = (amount: number, date: string, created_at?: string, side: 'owed' | 'youOwe' = 'owed'): LedgerSettlement =>
+  ({ side, amount, date, created_at });
+const show = (rows: { label: string; left: number }[]) => rows.map(r => [r.label, Math.round(r.left)]);
 
-describe('sinceLastSettled', () => {
+describe('openSplits', () => {
   it('closes both sides when the net was paid', () => {
-    // Owed 20,043.70 (3,300 of it opening), you owed 3,900, paid 16,144
-    const left = sinceLastSettled([
-      e('meals', 16743.7, '2026-10-20'),
-      e('old transport', -3900, '2026-10-21'),
-      e('settled', -16144, '2026-10-30', true),
-      e('railways', 62573, '2026-11-20'),
-      e('new transport', -1343, '2026-11-21'),
-      e('part payment', -20000, '2026-12-01', true),
-    ], 3300, isZero);
-    expect(ids(left)).toEqual(['railways', 'new transport', 'part payment']);
-    expect(left.reduce((s, r) => s + r.delta, 0)).toBe(41230);
+    const r = openSplits([
+      item('owed', 'meals', 20043.7, '2026-10-20'), item('youOwe', 'transport', 3900, '2026-10-21'),
+    ], [pay(16144, '2026-10-30')], isZero);
+    expect(r).toMatchObject({ owed: [], youOwe: [], paid: { owed: 0, youOwe: 0 }, offset: 0 });
   });
-  it('keeps everything when only part was paid', () => {
-    expect(ids(sinceLastSettled([e('a', 1000, '2026-10-01'), e('p', -400, '2026-10-02', true)], 0, isZero)))
-      .toEqual(['a', 'p']);
+  it('closes the old items when an entry saved just before the settlement was not in the payment', () => {
+    const r = openSplits([
+      item('owed', 'meals', 20043.74, '2026-10-01', '2026-10-30T11:50:00Z'),
+      item('youOwe', 'old transport', 3900, '2026-10-01', '2026-10-13T14:17:00Z'),
+      item('youOwe', 'new transport', 1343, '2026-10-13', '2026-10-30T12:14:00Z'),
+      item('owed', 'transport share', 447.67, '2026-10-13', '2026-10-30T12:14:00Z'),
+      item('owed', 'lunches', 6410.86, '2026-12-10', '2026-12-11T10:00:00Z'),
+      item('owed', 'railways', 55715, '2026-12-22', '2026-12-24T07:31:00Z'),
+      item('owed', 'al adeeb', 1062.5, '2026-12-24', '2026-12-24T14:38:00Z'),
+    ], [pay(16144, '2026-10-30', '2026-10-30T12:14:30Z'), pay(20000, '2026-12-24', '2026-12-24T07:32:00Z')], isZero);
+    expect(show(r.owed)).toEqual([['railways', 41230], ['al adeeb', 1063]]);
+    expect(r.youOwe).toEqual([]);
+    expect(r.paid.owed).toBe(36144);
+    expect(Math.round(r.offset)).toBe(5243);
   });
-  it('leaves nothing when all is settled', () => {
-    expect(sinceLastSettled([e('a', 1000, '2026-10-01'), e('p', -1000, '2026-10-01', true)], 0, isZero)).toEqual([]);
+  it('lists both sides in full until something is settled', () => {
+    const r = openSplits([item('owed', 'a', 1000, '2026-10-01'), item('youOwe', 'b', 300, '2026-10-02')], [], isZero);
+    expect([show(r.owed), show(r.youOwe)]).toEqual([[['a', 1000]], [['b', 300]]]);
   });
   it('keeps a backdated entry that was saved after the settlement', () => {
-    expect(ids(sinceLastSettled([
-      e('late', 500, '2026-10-01', false, '2026-11-05T10:00:00Z'),
-      e('a', 1000, '2026-10-02', false, '2026-10-02T10:00:00Z'),
-      e('p', -1000, '2026-10-30', true, '2026-10-30T10:00:00Z'),
-    ], 0, isZero))).toEqual(['late']);
+    const r = openSplits([
+      item('owed', 'late', 500, '2026-10-01', '2026-11-05T10:00:00Z'),
+      item('owed', 'a', 1000, '2026-10-02', '2026-10-02T10:00:00Z'),
+    ], [pay(1000, '2026-10-30', '2026-10-30T10:00:00Z')], isZero);
+    expect(show(r.owed)).toEqual([['late', 500]]);
+  });
+  it('uses an overpayment on later items', () => {
+    const r = openSplits([item('owed', 'a', 1000, '2026-10-01'), item('owed', 'b', 700, '2026-10-05')],
+      [pay(1200, '2026-10-02')], isZero);
+    expect(show(r.owed)).toEqual([['b', 500]]);
+  });
+  it('works the same when you pay them', () => {
+    const r = openSplits([item('owed', 'a', 200, '2026-10-01'), item('youOwe', 'b', 1000, '2026-10-01')],
+      [pay(800, '2026-10-02', undefined, 'youOwe')], isZero);
+    expect([r.owed, r.youOwe]).toEqual([[], []]);
   });
 });
