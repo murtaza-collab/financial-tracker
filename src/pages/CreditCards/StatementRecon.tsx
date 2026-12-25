@@ -8,6 +8,7 @@ import { formatCurrency, curOf } from '../../lib/currency';
 import { extractLinesFromPDF } from '../../lib/pdfExtract';
 import { detectBankAndParse, SUPPORTED_BANKS } from '../../lib/statementParsers';
 import type { ParsedStatement, ParsedTransaction } from '../../lib/statementParsers';
+import { isInstalmentLine } from '../../lib/cardInstalment';
 
 const CATEGORIES = [
   'Grocery', 'Restaurant & Food', 'Fuel', 'Utility Bills', 'Mobile & Internet',
@@ -24,7 +25,8 @@ interface CreditCard {
   currency?: string;
 }
 
-type ReconStatus = 'matched' | 'other_account' | 'missing' | 'added' | 'credit';
+// instalment: the SBS plan itself (transfer into it, monthly instalment), not new spending
+type ReconStatus = 'matched' | 'other_account' | 'missing' | 'added' | 'credit' | 'instalment';
 
 interface ReconItem {
   parsed: ParsedTransaction;
@@ -43,11 +45,11 @@ type Step = 'upload' | 'preview' | 'results';
 
 const STATUS_COLOR: Record<ReconStatus, string> = {
   matched: 'success', missing: 'danger', other_account: 'info',
-  credit: 'secondary', added: 'primary',
+  credit: 'secondary', added: 'primary', instalment: 'warning',
 };
 const STATUS_LABEL: Record<ReconStatus, string> = {
   matched: '✓ Matched', missing: 'Missing', other_account: 'Other Account',
-  credit: 'Credit', added: 'Added ✓',
+  credit: 'Credit', added: 'Added ✓', instalment: 'Instalment',
 };
 
 const StatementRecon: React.FC<Props> = ({ card, userId, onClose, onDone }) => {
@@ -127,6 +129,7 @@ const StatementRecon: React.FC<Props> = ({ card, userId, onClose, onDone }) => {
       const db = dbTxns || [];
 
       const reconItems: ReconItem[] = txns.map(parsed => {
+        if (isInstalmentLine(parsed.description)) return { parsed, status: 'instalment', adding: false };
         if (parsed.isCredit) return { parsed, status: 'credit', adding: false };
 
         const parsedMs = new Date(parsed.date).getTime();
@@ -197,6 +200,7 @@ const StatementRecon: React.FC<Props> = ({ card, userId, onClose, onDone }) => {
     other: items.filter(i => i.status === 'other_account').length,
     credits: items.filter(i => i.status === 'credit').length,
     added: items.filter(i => i.status === 'added').length,
+    instalment: items.filter(i => i.status === 'instalment').length,
   };
 
   return (
@@ -349,7 +353,16 @@ const StatementRecon: React.FC<Props> = ({ card, userId, onClose, onDone }) => {
               {counts.other > 0 && <Badge color="info" className="fs-12 px-3 py-2">{counts.other} On Other Account</Badge>}
               {counts.credits > 0 && <Badge color="secondary" className="fs-12 px-3 py-2">{counts.credits} Credits</Badge>}
               {counts.added > 0 && <Badge color="primary" className="fs-12 px-3 py-2">{counts.added} Added</Badge>}
+              {counts.instalment > 0 && <Badge color="warning" className="fs-12 px-3 py-2">{counts.instalment} Instalment</Badge>}
             </div>
+            {counts.instalment > 0 && (
+              <Alert color="warning" className="fs-13">
+                <strong>Instalment</strong> lines are an SBS / instalment plan: spending already on this card moved into
+                monthly instalments. They are not new spending, so they are not added. Track the plan on
+                the <strong>EMI Tracker</strong> with this card and "Converted from balance already on this card" ticked.
+                Fees and service charges on the plan are real costs and can be added below.
+              </Alert>
+            )}
 
             <div className="table-responsive" style={{ maxHeight: 480 }}>
               <Table size="sm" className="table-hover align-middle mb-0">
@@ -370,6 +383,7 @@ const StatementRecon: React.FC<Props> = ({ card, userId, onClose, onDone }) => {
                       item.status === 'missing' ? 'table-danger' :
                       item.status === 'added' ? 'table-primary' :
                       item.status === 'other_account' ? 'table-info' :
+                      item.status === 'instalment' ? 'table-warning' :
                       'table-secondary'
                     }>
                       <td className="text-nowrap fs-12">{item.parsed.date}</td>

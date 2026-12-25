@@ -6,7 +6,8 @@ import { supabase } from '../../lib/supabase';
 import { useAuth } from '../../context/AuthContext';
 import { formatCurrency, curOf, sumByCurrency } from '../../lib/currency';
 import CurrencyTotals from '../../Components/Common/CurrencyTotals';
-import { isCard, accountOptionLabel } from '../../lib/balances';
+import { isCard, accountOptionLabel, balanceAfter } from '../../lib/balances';
+import { planMarkup, markupForMonth } from '../../lib/cardInstalment';
 import BreadCrumb from '../../Components/Common/BreadCrumb';
 
 interface Account { id: string; name: string; type: string; balance: number; credit_limit?: number; currency?: string; }
@@ -14,6 +15,8 @@ interface EMI {
   id: string; loan_name: string; principal: number; emi_amount: number;
   start_date: string; tenure_months: number; account_id: string;
   interest_rate: number; paid_count: number; is_active: boolean;
+  // Plan made from balance already on a card (SBS): its purchases were already expenses
+  from_card_balance?: boolean;
   accounts?: { name: string };
   currency?: string;
 }
@@ -97,6 +100,7 @@ const EMIs = () => {
       tenure_months: '',
       account_id: '',
       interest_rate: '',
+      from_card_balance: false,
     },
     validationSchema: Yup.object({
       loan_name: Yup.string().required('Please enter loan name'),
@@ -122,9 +126,16 @@ const EMIs = () => {
           interest_rate: Number(values.interest_rate) || null,
           paid_count: 0,
           is_active: true,
+          // Only sent when ticked, so the page works before scripts/add-emi-from-card-balance.sql is run
+          ...(values.from_card_balance && isCard(emiAccount?.type) ? { from_card_balance: true } : {}),
         }).select().single();
 
-        if (emiErr) throw emiErr;
+        if (emiErr) {
+          if (/from_card_balance/.test(emiErr.message)) {
+            throw new Error('Run scripts/add-emi-from-card-balance.sql in the Supabase SQL Editor once, then try again.');
+          }
+          throw emiErr;
+        }
 
         // Generate full schedule
         await generateSchedule(
@@ -156,6 +167,7 @@ const EMIs = () => {
   };
 
   const handleMarkPaid = async () => {
+    if (selectedEMI?.from_card_balance) return handleMarkCardPlanPaid();
     if (!selectedEMI || !selectedPayment || !payAccount) {
       setError('Please select account');
       return;
@@ -194,6 +206,58 @@ const EMIs = () => {
       }).eq('id', selectedPayment.id);
 
       // Update paid count
+      await supabase.from('emis').update({
+        paid_count: selectedEMI.paid_count + 1,
+      }).eq('id', selectedEMI.id);
+
+      setPayModal(false);
+      fetchData();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  // A plan converted from card balance (SBS) is repaid through the card bill, and
+  // its purchases were already recorded as expenses. So the instalment is not new
+  // spending: only this month's share of the markup is, and it adds to what the
+  // card owes (the bank bills instalment = principal share + markup).
+  const handleMarkCardPlanPaid = async () => {
+    if (!selectedEMI || !selectedPayment) return;
+    setSaving(true);
+    setError('');
+    try {
+      const markup = markupForMonth(selectedEMI.principal, selectedEMI.emi_amount, selectedEMI.tenure_months, selectedPayment.month);
+      let txId: string | null = null;
+
+      if (markup > 0) {
+        const { data: freshCard } = await supabase
+          .from('accounts').select('balance, type').eq('id', selectedEMI.account_id).single();
+        const { data: tx, error: txErr } = await supabase.from('transactions').insert({
+          user_id: user?.id,
+          date: new Date(payDate).toISOString(),
+          amount: markup,
+          type: 'expense',
+          account_id: selectedEMI.account_id,
+          category: 'Other',
+          note: `Instalment markup — ${selectedEMI.loan_name}, month ${selectedPayment.month} of ${selectedEMI.tenure_months}`,
+          currency: curOf(selectedEMI),
+        }).select().single();
+        if (txErr) throw txErr;
+        txId = tx?.id || null;
+        if (freshCard) {
+          await supabase.from('accounts')
+            .update({ balance: balanceAfter(freshCard.balance, freshCard.type, 'out', markup) })
+            .eq('id', selectedEMI.account_id);
+        }
+      }
+
+      await supabase.from('emi_payments').update({
+        paid_date: payDate,
+        transaction_id: txId,
+      }).eq('id', selectedPayment.id);
+
       await supabase.from('emis').update({
         paid_count: selectedEMI.paid_count + 1,
       }).eq('id', selectedEMI.id);
@@ -336,11 +400,19 @@ const EMIs = () => {
                     <Card key={emi.id} className="mb-4 border">
                       <CardHeader className="d-flex justify-content-between align-items-center">
                         <div>
-                          <h5 className="mb-0">{emi.loan_name}</h5>
+                          <h5 className="mb-0">
+                            {emi.loan_name}
+                            {emi.from_card_balance && <Badge color="info" className="ms-2 fs-11 align-middle">From card balance</Badge>}
+                          </h5>
                           <small className="text-muted">
                             {emi.accounts?.name} • {formatCurrency(emi.emi_amount, curOf(emi))}/month • {emi.tenure_months} months
                             {emi.interest_rate ? ` • ${emi.interest_rate}% p.a.` : ''}
                           </small>
+                          {emi.from_card_balance && (
+                            <small className="text-muted d-block">
+                              Paid through the card bill. Only the markup ({formatCurrency(planMarkup(emi.principal, emi.emi_amount, emi.tenure_months), curOf(emi))} in all) counts as spending.
+                            </small>
+                          )}
                         </div>
                         {due && (
                           <Badge color={due.color} pill className="fs-12 px-3 py-2">{due.text}</Badge>
@@ -544,6 +616,25 @@ const EMIs = () => {
               </Col>
             </Row>
 
+            {isCard(emiAccount?.type) && (
+              <FormGroup check className="mb-3">
+                <Input
+                  type="checkbox" id="from_card_balance" name="from_card_balance"
+                  checked={emiForm.values.from_card_balance}
+                  onChange={emiForm.handleChange}
+                />
+                <Label check for="from_card_balance">
+                  Converted from balance already on this card (SBS / instalment plan)
+                </Label>
+                <small className="text-muted d-block">
+                  Tick when the bank moved existing card spending into instalments. Those purchases are already
+                  recorded, so each instalment only adds its markup as spending. Principal = amount converted
+                  (the "SBS Funds Transfer" line); Monthly EMI = the "Tenure" line on your statement. Add the
+                  processing fee and service charges as expenses (or via Statement Recon).
+                </small>
+              </FormGroup>
+            )}
+
             {emiForm.values.emi_amount && emiForm.values.tenure_months && (
               <div className="bg-light rounded p-3">
                 <div className="d-flex justify-content-between">
@@ -596,11 +687,23 @@ const EMIs = () => {
               </div>
             </div>
           )}
+          {selectedEMI?.from_card_balance && selectedPayment && (
+            <Alert color="info" className="fs-13">
+              This instalment is paid through your card bill, so no account is debited here.
+              {(() => {
+                const m = markupForMonth(selectedEMI.principal, selectedEMI.emi_amount, selectedEMI.tenure_months, selectedPayment.month);
+                return m > 0
+                  ? <> Only the markup, <strong>{formatCurrency(m, curOf(selectedEMI))}</strong>, is recorded as an expense on {selectedEMI.accounts?.name || 'the card'}.</>
+                  : <> It has no markup, so nothing is recorded as spending.</>;
+              })()}
+            </Alert>
+          )}
           <Form>
             <FormGroup>
               <Label>Payment Date <span className="text-danger">*</span></Label>
               <Input type="date" value={payDate} onChange={e => setPayDate(e.target.value)} />
             </FormGroup>
+            {!selectedEMI?.from_card_balance && (
             <FormGroup>
               <Label>Debit From <span className="text-danger">*</span></Label>
               <Input type="select" value={payAccount} onChange={e => setPayAccount(e.target.value)}>
@@ -611,6 +714,7 @@ const EMIs = () => {
                 <small className="text-warning d-block mt-1">No {curOf(selectedEMI)} account yet — add one on Accounts first.</small>
               )}
             </FormGroup>
+            )}
           </Form>
         </ModalBody>
         <ModalFooter>
