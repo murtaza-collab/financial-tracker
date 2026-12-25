@@ -76,7 +76,10 @@ const CreditCards = () => {
   const [payAccount, setPayAccount] = useState('');
   const [payDate, setPayDate] = useState(new Date().toLocaleDateString('en-CA'));
   const [payNote, setPayNote] = useState('');
-  const [payByOther, setPayByOther] = useState(false);
+  // account: from one of your accounts · other: someone else paid the card ·
+  // sbs: the bank moved this part of the bill into an instalment plan
+  const [payMode, setPayMode] = useState<'account' | 'other' | 'sbs'>('account');
+  const payByOther = payMode !== 'account';
 
   // Reconciliation
   const [reconCard, setReconCard] = useState<CreditCard | null>(null);
@@ -284,7 +287,7 @@ const CreditCards = () => {
     setPayAccount('');
     setPayDate(new Date().toLocaleDateString('en-CA'));
     setPayNote('');
-    setPayByOther(false);
+    setPayMode('account');
     setError('');
     setPaymentModal(true);
   };
@@ -350,8 +353,8 @@ const CreditCards = () => {
           .update({ balance: newPayFromBalance })
           .eq('id', payAccount);
       } else {
-        // Third-party payment — only log the payment record, no bank debit, no transaction
-        const noteWithMarker = `[ext] ${payNote || ''}`.trim();
+        // Third-party payment or SBS — only log the payment record, no bank debit, no transaction
+        const noteWithMarker = `${payMode === 'sbs' ? '[sbs]' : '[ext]'} ${payNote || ''}`.trim();
         await supabase.from('bill_payments').insert({
           bill_id: selectedBill.id,
           user_id: user?.id,
@@ -362,11 +365,15 @@ const CreditCards = () => {
         });
       }
 
-      // Reduce card outstanding (allow negative = credit/overpaid balance)
-      const newCardBalance = (freshCard?.balance || 0) - amount;
-      await supabase.from('accounts')
-        .update({ balance: newCardBalance })
-        .eq('id', selectedBill.account_id);
+      // Reduce card outstanding (allow negative = credit/overpaid balance).
+      // Not for SBS: the converted amount is still owed on the card, now through
+      // the instalment plan, so the outstanding stays as is.
+      if (payMode !== 'sbs') {
+        const newCardBalance = (freshCard?.balance || 0) - amount;
+        await supabase.from('accounts')
+          .update({ balance: newCardBalance })
+          .eq('id', selectedBill.account_id);
+      }
 
       // Recalculate total_paid from bill_payments table directly
       const { data: allPayments } = await supabase
@@ -747,6 +754,8 @@ const CreditCards = () => {
                                         ? p.accounts.name
                                         : p.note?.startsWith('[ext]')
                                           ? <span className="text-info fst-italic">Third-party</span>
+                                        : p.note?.startsWith('[sbs]')
+                                          ? <span className="text-warning fst-italic">Instalment plan (SBS)</span>
                                           : <span className="text-muted fst-italic">pre-existing</span>}
                                     </td>
                                     <td className="fs-12 text-end text-success fw-semibold">{formatCurrency(p.amount, curOf(card))}</td>
@@ -906,21 +915,29 @@ const CreditCards = () => {
               <Label>Amount ({billCurrency}) <span className="text-danger">*</span></Label>
               <Input type="number" value={payAmount} onChange={e => setPayAmount(e.target.value)} placeholder="Amount paid" />
             </FormGroup>
-            <FormGroup check className="mb-3">
+            <FormGroup>
+              <Label>Paid by</Label>
               <Input
-                type="checkbox"
-                id="payByOtherCheck"
-                checked={payByOther}
-                onChange={e => { setPayByOther(e.target.checked); setPayAccount(''); }}
-              />
-              <Label check htmlFor="payByOtherCheck" className="ms-2">
-                Someone else paid directly to the card
-              </Label>
+                type="select"
+                value={payMode}
+                onChange={e => { setPayMode(e.target.value as 'account' | 'other' | 'sbs'); setPayAccount(''); }}
+              >
+                <option value="account">One of my accounts</option>
+                <option value="other">Someone else paid directly to the card</option>
+                <option value="sbs">Moved into an instalment plan (SBS)</option>
+              </Input>
             </FormGroup>
-            {payByOther ? (
+            {payMode === 'other' ? (
               <div className="alert alert-info p-2 mb-3 fs-13">
                 <i className="ri-information-line me-1"></i>
                 Card outstanding will be reduced. Your bank accounts are not affected.
+              </div>
+            ) : payMode === 'sbs' ? (
+              <div className="alert alert-warning p-2 mb-3 fs-13">
+                <i className="ri-information-line me-1"></i>
+                Enter the amount the bank moved into the plan (the "SBS Funds Transfer" line). It counts toward
+                this bill, but the card outstanding doesn't change: you still owe it, through the plan's monthly
+                instalments on later bills. Track the plan on the EMI Tracker.
               </div>
             ) : (
               <FormGroup>
